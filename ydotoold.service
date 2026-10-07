@@ -1,0 +1,12 @@
+[Unit]
+Description=ydotool daemon (virtual uinput keyboard for Wayland typing)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ydotoold
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

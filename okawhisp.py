@@ -20,9 +20,10 @@ Config File (optional):
   ~/.config/okawhisp/config.toml  →  set defaults, no CLI needed
 
 Usage:
-  python okawhisp.py                          # Default: AltGr, medium, German
+  python okawhisp.py                          # Default: Pause, medium, German
   python okawhisp.py --key F8                 # Different hotkey
-  python okawhisp.py --key ALT_GR             # Explicit AltGr hotkey
+  python okawhisp.py --key PAUSE              # Explicit Pause/Break hotkey
+  python okawhisp.py --key ALT_GR             # AltGr (not recommended — collides with typing)
   python okawhisp.py --model small            # Smaller model
   python okawhisp.py --language en            # English
   python okawhisp.py --engine openai          # Local OpenAI Whisper
@@ -58,6 +59,7 @@ import socket
 import re
 import queue as _queue_mod
 import select
+import selectors
 from pathlib import Path
 from datetime import datetime
 try:
@@ -151,7 +153,7 @@ def load_config() -> dict:
 
     Example config.toml:
         [recording]
-        key = "ALT_GR"
+        key = "PAUSE"
         model = "large-v3"
         language = "de"
         engine = "faster"
@@ -632,8 +634,56 @@ def notify(title, message, urgency="normal"):
         pass
 
 
+def _use_ydotool():
+    """Wayland-native terminals (e.g. gnome-terminal) aren't XWayland clients, so
+    xdotool's XTEST events never reach them even though xdotool reports success.
+    ydotool injects via a virtual uinput keyboard, which every compositor sees."""
+    return (
+        sys.platform.startswith("linux")
+        and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        and shutil.which("ydotool") is not None
+    )
+
+
 def type_text(text):
-    """Type text into the active window via xdotool"""
+    """Type text into the active window (clipboard+paste under Wayland, xdotool under X11).
+
+    ydotool's 'type' maps characters through a US-QWERTY table baked into the
+    binary — it ignores the system's actual layout. On a Swiss/German QWERTZ
+    layout that swaps y/z and other symbols, and it has no mapping at all for
+    umlauts/ß, silently stopping mid-string the moment it hits one. Clipboard
+    paste sidesteps per-character mapping entirely: wl-copy transfers raw
+    UTF-8. Uses Ctrl+Shift+V, not Ctrl+V: shells bind plain Ctrl+V to
+    readline's quoted-insert, so terminal emulators (gnome-terminal, konsole,
+    kitty, alacritty, ...) deliberately use Ctrl+Shift+V for paste instead —
+    and it's unaffected by the y/z swap either way.
+    """
+    if _use_ydotool() and shutil.which("wl-copy") and shutil.which("wl-paste"):
+        old_clip = None
+        try:
+            old_clip = subprocess.run(
+                ['wl-paste', '--no-newline'], capture_output=True, timeout=2
+            ).stdout
+        except Exception:
+            pass
+        try:
+            subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
+            time.sleep(0.05)
+            subprocess.run(['ydotool', 'key', 'ctrl+shift+v'], check=True, timeout=5)
+            time.sleep(0.15)
+            return True
+        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
+            print(f"  ydotool/wl-copy Error: {e}")
+            return False
+        finally:
+            if old_clip is not None:
+                def _restore_clipboard():
+                    time.sleep(1.0)
+                    try:
+                        subprocess.run(['wl-copy'], input=old_clip, check=True, timeout=5)
+                    except Exception:
+                        pass
+                threading.Thread(target=_restore_clipboard, daemon=True).start()
     try:
         subprocess.run(
             ['xdotool', 'type', '--delay', '10', '--clearmodifiers', text],
@@ -1440,6 +1490,13 @@ def _handle_control_request(req):
         IDLE_CLOSE_SECONDS = sec
         return {"ok": True, "message": f"idle_auto_close_seconds={sec}"}
 
+    if op == "type":
+        text = req.get("text", "")
+        if not text:
+            return {"ok": False, "message": "no text given"}
+        ok = type_text(text)
+        return {"ok": ok, "message": "typed" if ok else "typing failed"}
+
     if op == "test.trigger":
         name = req.get("name")
         text = req.get("text", "")
@@ -1564,6 +1621,7 @@ def _watch_transcription_worker():
         # Typing triggers need actual payload text
         if not payload and name in ("type_to_telegram", "type_to_active"):
             log.info(f"  [watch] trigger '{name}' skipped (empty payload)")
+            play_sound("mic_error")
             continue
         if not payload:
             payload = text
@@ -1576,12 +1634,17 @@ def _watch_transcription_worker():
             continue
         _trigger_last_fire[name] = now
 
-        # Execute
+        # Execute — chime pair mirrors the hotkey flow (start = recognized,
+        # end = done), even though here both land right after the fact: the
+        # whole utterance was already captured by the time we can match it.
+        play_sound("record_start")
         ok, msg = _run_action_trigger(trig, payload, raw_text=text)
         if ok:
             log.info(f"  [watch] action OK: {name} | '{payload[:120]}'")
+            play_sound("record_end")
         else:
             log.warning(f"  [watch] action FAIL: {name}: {msg}")
+            play_sound("mic_error")
 
 
 def _watch_loop():
@@ -1930,13 +1993,16 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         if ptt_mode:
             time.sleep(0.1)
             try:
-                subprocess.run(['xdotool', 'key', 'Return'], check=True, timeout=2)
+                if _use_ydotool():
+                    subprocess.run(['ydotool', 'key', 'enter'], check=True, timeout=2)
+                else:
+                    subprocess.run(['xdotool', 'key', 'Return'], check=True, timeout=2)
                 log.info("  [8] ⏎  PTT mode: Enter pressed (message sent)")
             except Exception as e:
                 log.warning(f"  [8] ⚠️  PTT Enter failed: {e}")
     else:
-        notify("⚠️ Error", "Typing failed (xdotool)", urgency="critical")
-        log.error("  [8] ❌ xdotool typing failed")
+        notify("⚠️ Error", "Typing failed", urgency="critical")
+        log.error("  [8] ❌ typing failed")
 
 
 def listen_keyboard_hotkey(hotkey):
@@ -1959,6 +2025,12 @@ def listen_keyboard_hotkey(hotkey):
             'F9': keyboard.Key.f9, 'F10': keyboard.Key.f10,
             'F11': keyboard.Key.f11, 'F12': keyboard.Key.f12,
         }
+        pause_key = getattr(keyboard.Key, 'pause', None)
+        if pause_key is not None:
+            key_map.update({'PAUSE': pause_key, 'BREAK': pause_key})
+        scroll_lock_key = getattr(keyboard.Key, 'scroll_lock', None)
+        if scroll_lock_key is not None:
+            key_map['SCROLL_LOCK'] = scroll_lock_key
 
         # AltGr aliases (layout-dependent naming)
         if alt_gr_key is not None:
@@ -2129,6 +2201,159 @@ def listen_keyboard_hotkey(hotkey):
     return True
 
 
+def listen_evdev_hotkey(hotkey):
+    """Listen for global hotkey via evdev (raw /dev/input).
+
+    pynput's Linux backend only sees key events the X server receives, which
+    under a native Wayland session (gnome-wayland etc.) only happens while an
+    XWayland client has focus. Reading /dev/input directly bypasses the
+    compositor/X server entirely, so the hotkey works regardless of window focus.
+    Requires read access to /dev/input/event* — granted via a uaccess udev
+    tag (see install.sh), not group membership: group changes only apply
+    after a fresh login, uaccess applies immediately.
+    """
+    try:
+        import evdev
+        from evdev import ecodes
+    except ImportError:
+        return False
+
+    hotkey_norm = hotkey.upper().replace('-', '_').replace(' ', '_')
+    is_altgr_hotkey = hotkey_norm in ('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT')
+
+    key_code_map = {
+        'F1': ecodes.KEY_F1, 'F2': ecodes.KEY_F2, 'F3': ecodes.KEY_F3, 'F4': ecodes.KEY_F4,
+        'F5': ecodes.KEY_F5, 'F6': ecodes.KEY_F6, 'F7': ecodes.KEY_F7, 'F8': ecodes.KEY_F8,
+        'F9': ecodes.KEY_F9, 'F10': ecodes.KEY_F10, 'F11': ecodes.KEY_F11, 'F12': ecodes.KEY_F12,
+        'PAUSE': ecodes.KEY_PAUSE, 'BREAK': ecodes.KEY_PAUSE,
+        'SCROLL_LOCK': ecodes.KEY_SCROLLLOCK,
+    }
+    target_code = key_code_map.get(hotkey_norm)
+    if target_code is None and not is_altgr_hotkey:
+        log.warning(f"  ⚠ evdev: unknown hotkey '{hotkey}' — falling back")
+        return False
+
+    def is_hotkey_code(code):
+        return code == ecodes.KEY_RIGHTALT if is_altgr_hotkey else code == target_code
+
+    try:
+        devices = [evdev.InputDevice(p) for p in evdev.list_devices()]
+    except Exception as e:
+        log.warning(f"  ⚠ evdev: cannot list input devices: {e}")
+        return False
+
+    keyboards = [
+        d for d in devices
+        if ecodes.EV_KEY in d.capabilities() and ecodes.KEY_A in d.capabilities()[ecodes.EV_KEY]
+    ]
+    for d in devices:
+        if d not in keyboards:
+            d.close()
+
+    if not keyboards:
+        log.warning("  ⚠ evdev: no readable keyboard devices found (missing udev uaccess rule? see install.sh) — falling back")
+        return False
+
+    print(f"  🎹 Hotkey: {hotkey}")
+    print(f"  📍 Method: evdev (raw /dev/input, Wayland-safe)")
+    print(f"  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
+    log.info(f"  📍 evdev: monitoring {len(keyboards)} keyboard device(s)")
+
+    ptt_state = {
+        'press_time': None,
+        'ptt_active': False,
+        'ptt_threshold': 0.3,
+    }
+
+    def handle_press():
+        if _recording_lock.locked():
+            log.debug("🔑 Ignored (recording in progress)")
+            return
+        if ptt_state['press_time'] is not None:
+            return  # auto-repeat while held — already tracking this press
+
+        ptt_state['press_time'] = time.time()
+        ptt_state['ptt_active'] = False
+
+        def check_ptt():
+            time.sleep(ptt_state['ptt_threshold'])
+            if ptt_state['press_time'] is not None and not _recording_lock.locked():
+                ptt_state['ptt_active'] = True
+                log.info("▶  PTT mode — Recording while key held")
+
+                thread = threading.Thread(
+                    target=lambda: do_voice_input(ptt_mode=True, skip_start_sound=True),
+                    daemon=True,
+                )
+                thread.start()
+
+                def _late_ptt_chime():
+                    ready = _recording_ready_event.wait(timeout=1.5)
+                    if not ready:
+                        log.warning("  [ptt] ready-event timeout; playing start chime fallback")
+                    play_sound("record_start")
+                threading.Thread(target=_late_ptt_chime, daemon=True).start()
+
+        threading.Thread(target=check_ptt, daemon=True).start()
+
+    def handle_release():
+        if ptt_state['press_time'] is None:
+            return
+        press_duration = time.time() - ptt_state['press_time']
+        was_ptt = ptt_state['ptt_active']
+        ptt_state['press_time'] = None
+        ptt_state['ptt_active'] = False
+
+        if was_ptt:
+            log.info(f"◀  PTT release after {press_duration:.1f}s — Stopping")
+            global _ptt_stop_requested
+            _ptt_stop_requested = True
+
+            def _ptt_stop_chime_on_event():
+                stopped = _recording_stopped_event.wait(timeout=2.5)
+                if not stopped:
+                    log.warning("  [ptt] stop-event timeout; playing stop chime fallback")
+                play_sound("record_end")
+            threading.Thread(target=_ptt_stop_chime_on_event, daemon=True).start()
+        elif press_duration < ptt_state['ptt_threshold'] and not _recording_lock.locked():
+            log.info("▶  Short press — Toggle mode")
+            thread = threading.Thread(target=lambda: do_voice_input(ptt_mode=False), daemon=True)
+            thread.start()
+
+    sel = selectors.DefaultSelector()
+    for dev in keyboards:
+        sel.register(dev, selectors.EVENT_READ)
+
+    try:
+        while not should_exit:
+            try:
+                for sel_key, _ in sel.select(timeout=1.0):
+                    dev = sel_key.fileobj
+                    try:
+                        for event in dev.read():
+                            if event.type == ecodes.EV_KEY and is_hotkey_code(event.code):
+                                if event.value == 1:
+                                    handle_press()
+                                elif event.value == 0:
+                                    handle_release()
+                    except BlockingIOError:
+                        continue
+            except Exception as e:
+                if should_exit:
+                    break
+                log.warning(f"  ⚠ evdev listener error: {e} — restarting in 3s...")
+                time.sleep(3)
+    finally:
+        for dev in keyboards:
+            try:
+                sel.unregister(dev)
+                dev.close()
+            except Exception:
+                pass
+
+    return True
+
+
 def listen_xbindkeys_hotkey(hotkey):
     """Fallback: Enter-based input"""
     print(f"  ⚠️  pynput not installed.")
@@ -2230,8 +2455,8 @@ Examples:
 Config file: ~/.config/okawhisp/config.toml
         """
     )
-    parser.add_argument('--key', default=rec.get('key', 'ALT_GR'),
-                        help='Recording hotkey (ALT_GR or F1-F12, default: ALT_GR)')
+    parser.add_argument('--key', default=rec.get('key', 'PAUSE'),
+                        help='Recording hotkey (PAUSE, SCROLL_LOCK, ALT_GR, or F1-F12, default: PAUSE)')
     parser.add_argument('--model', default=rec.get('model', 'medium'),
                         help='Whisper Model: tiny/base/small/medium/large-v3 (default: medium)')
     parser.add_argument('--language', default=rec.get('language', 'de'),
@@ -2307,12 +2532,21 @@ Config file: ~/.config/okawhisp/config.toml
         print(f"  ❌ xdotool not found! Install via: sudo apt install xdotool")
         sys.exit(1)
 
-    # Wayland warning — xdotool only works on X11
+    # Wayland: xdotool/XTEST can't reach native Wayland clients (e.g. gnome-terminal),
+    # so typing goes through clipboard+paste (wl-copy + ydotool Ctrl+V) instead —
+    # see type_text() for why ydotool's own 'type' can't be used directly.
     session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
     if session_type == "wayland":
-        print(f"  ⚠️  Wayland detected — xdotool may not work for typing.")
-        print(f"     Consider using X11 session or ydotool for Wayland support.")
-        log.warning("  Wayland session detected — xdotool typing may fail")
+        missing = [t for t in ("ydotool", "wl-copy", "wl-paste") if not shutil.which(t)]
+        if not missing:
+            print(f"  ✅ Wayland detected — typing via clipboard+paste (wl-copy + ydotool)")
+            if not os.path.exists("/tmp/.ydotool_socket"):
+                print(f"  ⚠️  ydotoold socket not found — typing may be unreliable. Check: systemctl --user status ydotoold")
+                log.warning("  ydotoold socket missing — typing may silently fail")
+        else:
+            print(f"  ⚠️  Wayland detected, but missing: {', '.join(missing)} — typing will likely fail.")
+            print(f"     Install via: sudo apt install ydotool ydotoold wl-clipboard")
+            log.warning(f"  Wayland session detected, missing tools: {', '.join(missing)}")
     print()
 
     # GPU check
@@ -2463,7 +2697,17 @@ Config file: ~/.config/okawhisp/config.toml
     # This ensures the watch loop gets a clean parec process.
     _start_watch_thread()
 
-    if not listen_keyboard_hotkey(args.key):
+    # Prefer evdev on Wayland (pynput can't see keys outside XWayland focus);
+    # otherwise try pynput first and fall back to evdev, then to Enter-key input.
+    is_linux = sys.platform.startswith("linux")
+    on_wayland = is_linux and session_type == "wayland"
+
+    started = listen_evdev_hotkey(args.key) if on_wayland else False
+    if not started:
+        started = listen_keyboard_hotkey(args.key)
+    if not started and is_linux:
+        started = listen_evdev_hotkey(args.key)
+    if not started:
         listen_xbindkeys_hotkey(args.key)
 
     # Cleanup on exit

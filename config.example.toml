@@ -3,7 +3,7 @@
 # All settings are optional — CLI arguments always override these values.
 
 [recording]
-key      = "F9"       # Hotkey: ALT_GR, F1–F12
+key      = "PAUSE"    # Hotkey: PAUSE (recommended), SCROLL_LOCK, F1–F12, ALT_GR (collides with typing)
 model    = "medium"   # Whisper model: tiny | base | small | medium | large-v3
 language = "de"       # Language code or "auto" for auto-detect
 engine   = "faster"   # faster | openai | api
@@ -70,7 +70,7 @@ args = ["watch", "duration", "5m"]
 name = "type_here"
 match = ["type here", "write here"]
 command = "/bin/bash"
-args = ["-lc", "xdotool type --delay 5 --clearmodifiers \"$OKAWISP_TEXT\""]
+args = ["-lc", "okawhispctl type \"$OKAWISP_TEXT\""]
 
 [[actions.triggers]]
 name = "type_to_telegram"

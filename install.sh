@@ -38,22 +38,50 @@ if [ "$PLATFORM" = "linux" ]; then
         command -v "$cmd" &>/dev/null || MISSING+=("$cmd")
     done
 
-    if [ ${#MISSING[@]} -gt 0 ]; then
-        info "Installing missing packages: ${MISSING[*]}"
+    # Wayland typing needs these too (ydotool/ydotoold for the hotkey+paste
+    # keystroke, wl-copy/wl-paste for the clipboard step — xdotool/XTEST never
+    # reaches native Wayland clients like gnome-terminal). Installed
+    # unconditionally so switching session types later just works.
+    WAYLAND_MISSING=()
+    for cmd in ydotool ydotoold wl-copy wl-paste; do
+        command -v "$cmd" &>/dev/null || WAYLAND_MISSING+=("$cmd")
+    done
+
+    if [ ${#MISSING[@]} -gt 0 ] || [ ${#WAYLAND_MISSING[@]} -gt 0 ]; then
+        info "Installing missing packages: ${MISSING[*]} ${WAYLAND_MISSING[*]}"
         if command -v apt-get &>/dev/null; then
-            sudo apt-get install -y xdotool pulseaudio-utils python3 2>/dev/null \
-                || warn "Auto-install failed. Run: sudo apt install xdotool pulseaudio-utils"
+            sudo apt-get install -y xdotool pulseaudio-utils python3 ydotool ydotoold wl-clipboard 2>/dev/null \
+                || warn "Auto-install failed. Run: sudo apt install xdotool pulseaudio-utils ydotool ydotoold wl-clipboard"
         elif command -v dnf &>/dev/null; then
-            sudo dnf install -y xdotool pulseaudio-utils python3 2>/dev/null \
-                || warn "Auto-install failed. Run: sudo dnf install xdotool pulseaudio-utils"
+            sudo dnf install -y xdotool pulseaudio-utils python3 ydotool wl-clipboard 2>/dev/null \
+                || warn "Auto-install failed. Run: sudo dnf install xdotool pulseaudio-utils ydotool wl-clipboard"
         elif command -v pacman &>/dev/null; then
-            sudo pacman -S --noconfirm xdotool libpulse python 2>/dev/null \
-                || warn "Auto-install failed. Run: sudo pacman -S xdotool libpulse python"
+            sudo pacman -S --noconfirm xdotool libpulse python ydotool wl-clipboard 2>/dev/null \
+                || warn "Auto-install failed. Run: sudo pacman -S xdotool libpulse python ydotool wl-clipboard"
         elif command -v zypper &>/dev/null; then
-            sudo zypper install -y xdotool pulseaudio-utils python3 2>/dev/null \
+            sudo zypper install -y xdotool pulseaudio-utils python3 ydotool wl-clipboard 2>/dev/null \
                 || warn "Auto-install failed."
         else
-            warn "Unknown package manager. Install manually: ${MISSING[*]}"
+            warn "Unknown package manager. Install manually: ${MISSING[*]} ${WAYLAND_MISSING[*]}"
+        fi
+    fi
+
+    # Wayland hotkey detection reads /dev/input directly (pynput/X11 can't see
+    # keys under a native Wayland compositor). That needs read access to the
+    # keyboard device — granted via a uaccess udev tag, which applies
+    # immediately to the logged-in seat user. Deliberately NOT done via group
+    # membership: group changes only take effect after a fresh login/reboot,
+    # and this installer must not require that.
+    UDEV_RULE="/etc/udev/rules.d/70-okawhisp-input.rules"
+    if [ ! -f "$UDEV_RULE" ]; then
+        info "Granting keyboard device access for Wayland hotkey detection..."
+        if echo 'SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"' \
+                | sudo tee "$UDEV_RULE" >/dev/null \
+            && sudo udevadm control --reload-rules \
+            && sudo udevadm trigger --subsystem-match=input; then
+            ok "Keyboard access granted (no logout needed)"
+        else
+            warn "Could not install udev rule — Wayland hotkey detection may fall back to pynput (X11-only)"
         fi
     fi
 
@@ -129,6 +157,7 @@ check_and_install "numpy"
 check_and_install "faster-whisper"     "faster_whisper"
 check_and_install "silero-vad"         "silero_vad"
 check_and_install "pynput"
+check_and_install "evdev"
 check_and_install "huggingface_hub"    "huggingface_hub"
 check_and_install "hf-transfer"        "hf_transfer"
 
@@ -281,12 +310,32 @@ if [ "$PLATFORM" = "linux" ]; then
     else
         SERVICE_DIR="$HOME/.config/systemd/user"
         SERVICE_FILE="$SERVICE_DIR/okawhisp.service"
+        YDOTOOLD_SERVICE_FILE="$SERVICE_DIR/ydotoold.service"
         mkdir -p "$SERVICE_DIR"
+
+        # ydotoold — virtual uinput keyboard daemon, needed for Wayland typing
+        # (clipboard+paste) and the PTT Enter keystroke. Harmless on X11: it
+        # just sits idle since xdotool is used there instead.
+        cat > "$YDOTOOLD_SERVICE_FILE" <<EOF
+[Unit]
+Description=ydotool daemon (virtual uinput keyboard for Wayland typing)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ydotoold
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target
+EOF
 
         cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=OkaWhisp — System-Level Voice Input
-After=graphical-session.target pipewire.service
+After=graphical-session.target pipewire.service ydotoold.service
+Wants=ydotoold.service
 StartLimitBurst=3
 StartLimitIntervalSec=60s
 
@@ -307,6 +356,7 @@ WantedBy=graphical-session.target
 EOF
 
         systemctl --user daemon-reload
+        systemctl --user enable --now ydotoold.service
         systemctl --user enable okawhisp.service
 
         # Timestamp BEFORE starting — journal polling will only look at entries after this

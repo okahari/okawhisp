@@ -186,6 +186,9 @@ def main():
     wset = watch_sub.add_parser("set")
     wset.add_argument("--idle-close", required=True, dest="idle_close", help="e.g. 60s")
 
+    typ = sub.add_parser("type")
+    typ.add_argument("text")
+
     test = sub.add_parser("test")
     test_sub = test.add_subparsers(dest="test_cmd", required=True)
     trg = test_sub.add_parser("trigger")
@@ -241,6 +244,8 @@ def main():
             req = {"op": "watch.set_idle_close", "idle_close": args.idle_close}
         else:
             parser.error("unknown watch command")
+    elif args.cmd == "type":
+        req = {"op": "type", "text": args.text}
     elif args.cmd == "test":
         if args.test_cmd == "trigger":
             req = {"op": "test.trigger", "name": args.name, "text": args.text}
