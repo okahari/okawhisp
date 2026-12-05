@@ -8,6 +8,9 @@ model    = "medium"   # Whisper model: tiny | base | small | medium | large-v3
 language = "de"       # Language code or "auto" for auto-detect
 engine   = "faster"   # faster | openai | api
 beam_size = 5         # 1 = fast, 5 = accurate
+# cpu_fallback_max_seconds = 180  # GPU out of memory (e.g. gaming) → transcribe on CPU
+#                                 # if the recording is at most this long (0 = off).
+#                                 # large-v3 on CPU ≈ 1/5 realtime: 3 min → ~40 s wait.
 # device = "bluez_input.XX_XX_XX_XX_XX_XX"  # Override mic device (default: system default)
 # Find source names with: pactl list sources short
 # Examples:

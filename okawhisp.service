@@ -17,8 +17,8 @@ Restart=always
 RestartSec=5s
 
 # Resource limits
-MemoryMax=4G
-MemoryHigh=3G
+MemoryMax=7G
+MemoryHigh=6G
 
 StandardOutput=journal
 StandardError=journal

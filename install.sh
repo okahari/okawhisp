@@ -345,8 +345,8 @@ ExecStart=%h/.local/bin/okawhisp-launcher.sh
 Environment="CUDA_VISIBLE_DEVICES=0"
 Restart=always
 RestartSec=5s
-MemoryMax=4G
-MemoryHigh=3G
+MemoryMax=7G
+MemoryHigh=6G
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=okawhisp

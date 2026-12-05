@@ -115,6 +115,12 @@ LANGUAGE = "de"             # German as default (None = auto-detect)
 ENGINE = "faster"           # faster-whisper or openai
 BEAM_SIZE = 5               # Beam search for better quality
 INITIAL_PROMPT = None       # Context prompt for technical terms
+# CPU fallback when the GPU runs out of memory (e.g. while gaming).
+# Measured: large-v3 int8 on CPU ≈ 0.2× realtime (60 s audio → ~12 s), so
+# 180 s audio → ~40 s wait.  Longer recordings are not attempted.  0 = off.
+CPU_FALLBACK_MAX_S = 180
+CPU_FALLBACK_THREADS = 8        # 8 was faster than 16 in benchmarks
+CPU_FALLBACK_UNLOAD_S = 300     # free the ~3 GB RAM CPU model after 5 min idle
 SILENCE_THRESHOLD = 200     # RMS threshold for silence (Jabra BT: speech ~220 RMS)
 SILENCE_DURATION = 2.0      # Seconds of silence until auto-stop (RMS fallback)
 MIN_RECORD_SECONDS = 1.0    # Minimum recording duration
@@ -347,7 +353,52 @@ def transcribe_faster_whisper(audio_np):
     if model is None:
         return "", "?"
 
-    segments, info = model.transcribe(
+    return _run_faster_whisper(model, audio_np)
+
+
+_cpu_model = None
+_cpu_model_lock = threading.Lock()
+_cpu_unload_timer = None
+
+
+def _unload_cpu_model():
+    global _cpu_model
+    with _cpu_model_lock:
+        if _cpu_model is not None:
+            _cpu_model = None
+            import gc
+            gc.collect()
+            log.info("  🧮 CPU fallback model unloaded (idle)")
+
+
+def transcribe_on_cpu(audio_np):
+    """Transcribe with a CPU copy of the faster-whisper model.
+
+    Used when the GPU is out of memory.  Same model → same quality, only
+    slower.  The CPU model is loaded on demand (~2 s) and unloaded again
+    after CPU_FALLBACK_UNLOAD_S of inactivity to free its RAM.
+    """
+    global _cpu_model, _cpu_unload_timer
+    with _cpu_model_lock:
+        if _cpu_unload_timer is not None:
+            _cpu_unload_timer.cancel()
+            _cpu_unload_timer = None
+        if _cpu_model is None:
+            from faster_whisper import WhisperModel
+            t0 = time.time()
+            _cpu_model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8",
+                                      cpu_threads=CPU_FALLBACK_THREADS)
+            log.info(f"  🧮 CPU fallback model '{MODEL_SIZE}' loaded in {time.time() - t0:.1f}s")
+        try:
+            return _run_faster_whisper(_cpu_model, audio_np)
+        finally:
+            _cpu_unload_timer = threading.Timer(CPU_FALLBACK_UNLOAD_S, _unload_cpu_model)
+            _cpu_unload_timer.daemon = True
+            _cpu_unload_timer.start()
+
+
+def _run_faster_whisper(m, audio_np):
+    segments, info = m.transcribe(
         audio_np,
         language=LANGUAGE,
         beam_size=BEAM_SIZE,
@@ -444,7 +495,107 @@ def transcribe_via_api(audio_np):
         raise
 
 
-def _play_pcm_sound(samples, sample_rate=44100):
+def _pactl_out(*args) -> str | None:
+    """Run pactl with C locale (stable English output). Returns stdout or None."""
+    try:
+        r = subprocess.run(['pactl', *args], capture_output=True, text=True, timeout=2,
+                           env={**os.environ, 'LC_ALL': 'C'})
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _output_sink_snapshot() -> dict:
+    """Default output sink: name, state, sample spec, mute, volume.
+
+    Taken right before a feedback sound starts, so that a missing sound can
+    be explained from the log afterwards (muted sink, wrong device, ...).
+    """
+    snap = {'sink': _pactl_out('get-default-sink') or '?', 'state': '?', 'spec': '?',
+            'muted': None, 'volume': None}
+    for line in (_pactl_out('list', 'short', 'sinks') or '').splitlines():
+        cols = line.split('\t')
+        if len(cols) >= 5 and cols[1] == snap['sink']:
+            snap['spec'], snap['state'] = cols[3], cols[4]
+            break
+    mute = _pactl_out('get-sink-mute', '@DEFAULT_SINK@') or ''
+    if 'yes' in mute:
+        snap['muted'] = True
+    elif 'no' in mute:
+        snap['muted'] = False
+    m = re.search(r'(\d+)%', _pactl_out('get-sink-volume', '@DEFAULT_SINK@') or '')
+    if m:
+        snap['volume'] = int(m.group(1))
+    return snap
+
+
+def _wav_duration(path: str) -> float | None:
+    try:
+        with wave.open(path, 'rb') as wf:
+            return wf.getnframes() / float(wf.getframerate())
+    except Exception:
+        return None
+
+
+def _spawn_paplay(path: str, label: str, blocking: bool = False) -> bool:
+    """Play a file via paplay and log outcome + output-device state.
+
+    Logs one line per sound: target sink, its state before playback, mute,
+    volume, paplay exit code and duration.  Anything suspicious (muted,
+    volume 0, paplay error, ended much earlier than the file length) is
+    logged as WARNING so missing feedback sounds can be traced afterwards.
+    """
+    snap = _output_sink_snapshot()
+    expected = _wav_duration(path)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.Popen(['paplay', path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        log.warning(f"  Sound[{label}]: paplay not found")
+        return False
+
+    def _report():
+        try:
+            _, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, err = proc.communicate()
+            err = (err or b'') + b' [killed after 15s timeout]'
+        elapsed = time.monotonic() - t0
+        err_txt = (err or b'').decode(errors='replace').strip()
+
+        vol = f"{snap['volume']}%" if snap['volume'] is not None else '?'
+        mute = {True: 'MUTED', False: 'unmuted', None: 'mute=?'}[snap['muted']]
+        line = (f"  🔊 Sound[{label}] {os.path.basename(path)} → {snap['sink']} "
+                f"({snap['state']}, {snap['spec']}, {mute}, vol {vol}) "
+                f"| paplay rc={proc.returncode} in {elapsed:.2f}s")
+
+        problems = []
+        if snap['muted']:
+            problems.append("output sink is MUTED")
+        if snap['volume'] == 0:
+            problems.append("output volume is 0%")
+        if proc.returncode != 0:
+            problems.append(f"paplay failed: {err_txt or 'no stderr'}")
+        elif expected and elapsed < expected * 0.5:
+            problems.append(f"ended early (file is {expected:.2f}s)")
+        if snap['sink'] == '?':
+            problems.append("no default sink")
+
+        if problems:
+            log.warning(line + " ⚠️  " + "; ".join(problems))
+        else:
+            log.info(line)
+
+    if blocking:
+        _report()
+    else:
+        threading.Thread(target=_report, daemon=True, name=f"sound-{label}").start()
+    return True
+
+
+def _play_pcm_sound(samples, sample_rate=44100, label: str = "pcm"):
     """Plays a short PCM signal via paplay (routes through PipeWire correctly)."""
     if samples is None or len(samples) == 0:
         return False
@@ -460,17 +611,13 @@ def _play_pcm_sound(samples, sample_rate=44100):
             wf.setsampwidth(2)
             wf.setframerate(sample_rate)
             wf.writeframes(pcm_bytes)
-        subprocess.Popen(
-            ['paplay', wav_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        return True
+        return _spawn_paplay(wav_path, label)
     except Exception as e:
         log.warning(f"  Sound: PCM playback failed: {e}")
         return False
 
 
-def _play_audio_file(file_path, blocking: bool = False):
+def _play_audio_file(file_path, blocking: bool = False, label: str = "file"):
     """Play an audio file via paplay (PulseAudio/PipeWire).
 
     paplay routes through PipeWire → correct output device regardless of
@@ -494,16 +641,7 @@ def _play_audio_file(file_path, blocking: bool = False):
                 return False
         play_path = wav_path
 
-    try:
-        cmd = ['paplay', play_path]
-        if blocking:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        else:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except FileNotFoundError:
-        log.warning("  Sound: paplay not found")
-        return False
+    return _spawn_paplay(play_path, label, blocking=blocking)
 
 
 def _switch_click_sound(sample_rate=44100):
@@ -595,7 +733,7 @@ def play_sound(sound_name, blocking: bool = False):
     }
 
     # 1) Custom sound files (user-provided).
-    if _play_audio_file(custom_file_map.get(sound_name), blocking=blocking):
+    if _play_audio_file(custom_file_map.get(sound_name), blocking=blocking, label=sound_name):
         return
 
     # 2) Synthetic sounds as fallback.
@@ -607,31 +745,60 @@ def play_sound(sound_name, blocking: bool = False):
     }
 
     builder = synthetic_sounds.get(sound_name)
-    if builder is not None and _play_pcm_sound(builder()):
+    if builder is not None and _play_pcm_sound(builder(), label=sound_name):
         return
 
     # 3) System sounds (last resort).
-    try:
-        sound_path = f'/usr/share/sounds/freedesktop/stereo/{sound_name}.oga'
-        if blocking:
-            subprocess.run(['paplay', sound_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        else:
-            subprocess.Popen(['paplay', sound_path],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:
-        pass
+    sound_path = f'/usr/share/sounds/freedesktop/stereo/{sound_name}.oga'
+    _spawn_paplay(sound_path, sound_name, blocking=blocking)
 
 
 def notify(title, message, urgency="normal"):
-    """Send desktop notification (optional)"""
+    """Send desktop notification (optional).
+
+    Uses notify-send if installed, otherwise talks to the notification
+    daemon directly via gdbus (notify-send is missing on some distros,
+    e.g. Pop!_OS/COSMIC).
+    """
+    timeout_ms = 8000 if urgency == "critical" else 2000
+    if shutil.which('notify-send'):
+        cmd = ['notify-send', '-a', 'OkaWhisp', '-u', urgency, '-t', str(timeout_ms), title, message]
+    elif shutil.which('gdbus'):
+        level = {"low": 0, "normal": 1, "critical": 2}.get(urgency, 1)
+        cmd = ['gdbus', 'call', '--session',
+               '--dest', 'org.freedesktop.Notifications',
+               '--object-path', '/org/freedesktop/Notifications',
+               '--method', 'org.freedesktop.Notifications.Notify',
+               'OkaWhisp', '0', 'audio-input-microphone', title, message,
+               '[]', f"{{'urgency': <byte {level}>}}", str(timeout_ms)]
+    else:
+        return
     try:
-        subprocess.Popen(
-            ['notify-send', '-u', urgency, '-t', '2000', title, message],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-    except FileNotFoundError:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
         pass
+
+
+def _gpu_memory_summary() -> str:
+    """Short 'used/total + top GPU consumers' line from nvidia-smi, or ''."""
+    try:
+        mem = subprocess.run(
+            ['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=3).stdout.strip().splitlines()[0]
+        used, total = [int(x) for x in mem.split(',')]
+        apps = subprocess.run(
+            ['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=3).stdout.strip().splitlines()
+        top = []
+        for line in apps:
+            pid, name, mib = [x.strip() for x in line.split(',')]
+            label = "OkaWhisp" if int(pid) == os.getpid() else os.path.basename(name)
+            top.append((int(mib), label))
+        top.sort(reverse=True)
+        parts = ", ".join(f"{label} {mib / 1024:.1f} GB" for mib, label in top[:3])
+        return f"{used / 1024:.1f}/{total / 1024:.1f} GB used ({parts})"
+    except Exception:
+        return ""
 
 
 def _use_ydotool():
@@ -1972,8 +2139,41 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         elapsed_trans = time.time() - t0
     except Exception as e:
         log.error(f"  [7] ❌ Transcription error: {e}")
-        notify("❌ Error", str(e), "critical")
-        return
+        text = None
+        if "out of memory" in str(e).lower():
+            gpu = _gpu_memory_summary()
+            if gpu:
+                log.error(f"  [7]    GPU memory: {gpu}")
+            can_fallback = (engine_type == "faster" and CPU_FALLBACK_MAX_S > 0
+                            and duration <= CPU_FALLBACK_MAX_S)
+            if can_fallback:
+                est = duration * 0.25 + 3
+                log.warning(f"  [7] 🧮 GPU full → CPU fallback ({duration:.1f}s audio, est. ~{est:.0f}s)")
+                notify("⚠️ GPU full – using CPU",
+                       f"Transcribing on the CPU, takes about {est:.0f} s.")
+                try:
+                    t0 = time.time()
+                    text, lang = transcribe_on_cpu(audio_np)
+                    elapsed_trans = time.time() - t0
+                    log.info(f"  [7] 🧮 CPU fallback done in {elapsed_trans:.1f}s")
+                except Exception as e2:
+                    log.error(f"  [7] ❌ CPU fallback failed: {e2}")
+                    notify("❌ Transcription failed",
+                           f"GPU full and CPU fallback failed: {e2}", "critical")
+            else:
+                limit = (f"Recording ({duration / 60:.1f} min) exceeds the CPU fallback "
+                         f"limit ({CPU_FALLBACK_MAX_S / 60:.0f} min). "
+                         if CPU_FALLBACK_MAX_S > 0 and duration > CPU_FALLBACK_MAX_S else "")
+                notify("❌ Transcription failed",
+                       "GPU memory is full – is a game or another GPU app running? "
+                       f"{limit}Nothing was typed."
+                       + (f"\n{gpu}" if gpu else ""), "critical")
+        else:
+            notify("❌ Transcription failed", str(e), "critical")
+        if text is None:
+            time.sleep(0.4)  # let the stop sound finish before the error tone
+            play_sound("mic_error")
+            return
 
     if not text:
         log.warning(f"  [7] No speech detected (duration={duration:.1f}s, RMS={rms_overall:.1f})")
@@ -2380,6 +2580,7 @@ def main():
     global WHISPER_API_BASE_URL, WHISPER_API_KEY, WHISPER_API_MODEL
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
+    global CPU_FALLBACK_MAX_S
 
     # ── Load config file (defaults) ──────────────────────────────
     cfg = load_config()
@@ -2397,6 +2598,8 @@ def main():
         log.info(f"  Config: device override = {INPUT_DEVICE}")
 
     # Config values as defaults (CLI overrides these)
+    if rec.get("cpu_fallback_max_seconds") is not None:
+        CPU_FALLBACK_MAX_S = int(rec["cpu_fallback_max_seconds"])
     if vad.get("enabled") is not None:    VAD_ENABLED        = vad["enabled"]
     if vad.get("threshold") is not None:  VAD_THRESHOLD      = float(vad["threshold"])
     if vad.get("min_silence_ms"):         VAD_MIN_SILENCE_MS = int(vad["min_silence_ms"])
