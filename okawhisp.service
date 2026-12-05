@@ -1,5 +1,5 @@
 [Unit]
-Description=OkaWhisp - System-Level Voice Input (F9 Hotkey)
+Description=OkaWhisp - System-Level Voice Input
 Documentation=https://github.com/okahari/okawhisp
 After=graphical-session.target pipewire.service ydotoold.service
 Wants=ydotoold.service

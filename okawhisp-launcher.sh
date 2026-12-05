@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
+INSTALL_DIR="${OKAWHISP_INSTALL_DIR:-$HOME/.local/share/okawhisp}"
+
+# Prefer the private venv created by install.sh; fall back to system python3
+# (e.g. for development checkouts).
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "${INSTALL_DIR}/venv/bin/python" ]]; then
+    PYTHON_BIN="${INSTALL_DIR}/venv/bin/python"
+  else
+    PYTHON_BIN="$(command -v python3 || true)"
+  fi
+fi
 if [[ -z "${PYTHON_BIN}" ]]; then
   echo "okawhisp-launcher: python3 not found" >&2
   exit 1
 fi
-
-INSTALL_DIR="${OKAWHISP_INSTALL_DIR:-$HOME/.local/share/okawhisp}"
 SCRIPT_PATH="${INSTALL_DIR}/okawhisp.py"
 USER_ID="$(id -u)"
 USER_NAME="${USER:-$(id -un)}"
