@@ -161,7 +161,7 @@ Removes the service, the program files, the virtual environment and the udev rul
 Older installers put the Python packages into your user site-packages (`pip install --user --break-system-packages`). The current installer uses a private venv instead. After upgrading you can remove the old packages if no other tool needs them:
 
 ```bash
-python3 -m pip uninstall --break-system-packages torch faster-whisper silero-vad pynput evdev hf-transfer
+python3 -m pip uninstall --break-system-packages torch faster-whisper silero-vad pynput evdev hf-transfer   # hf-transfer is no longer used
 ```
 
 ## Development

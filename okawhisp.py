@@ -2809,9 +2809,7 @@ Config file: ~/.config/okawhisp/config.toml
     else:
         # Load Whisper model locally
         print(f"  📦 Loading Whisper model '{MODEL_SIZE}' ({engine_type} engine)...")
-        if MODEL_SIZE in ["large-v3", "medium"]:
-            print("     ⏳ First download: ~2-3 GB, this may take a few minutes...")
-        print("     Progress may not be visible, please be patient.")
+        print("     (loaded from local cache; only the very first start downloads it)")
         load_start = time.time()
         try:
             if engine_type == "faster":

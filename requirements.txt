@@ -6,5 +6,4 @@ silero-vad>=6.0
 pynput                # X11 hotkey listener
 evdev                 # Wayland hotkey listener (/dev/input)
 huggingface_hub
-hf-transfer           # fast parallel model download (installer only)
 tomli; python_version < "3.11"

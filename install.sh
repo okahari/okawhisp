@@ -207,14 +207,8 @@ echo ""
 import sys, os
 from pathlib import Path
 
-# ── Fast parallel download via hf_transfer (Rust, multi-thread) ──────────────
-_HF_FAST = False
-try:
-    import hf_transfer as _  # noqa – just check it's importable
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    _HF_FAST = True
-except ImportError:
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+# ── Fast parallel download (huggingface_hub >= 1.0 uses the Xet backend) ─────
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 os.environ.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
 
@@ -247,8 +241,7 @@ def fmt_size(n):
 
 try:
     repo_id = "${HF_REPO}"
-    mode    = f"{'hf-transfer (parallel)' if _HF_FAST else 'standard'}"
-    sys.stdout.write(f"  Fetching file list from HuggingFace... [{mode}]\n")
+    sys.stdout.write("  Fetching file list from HuggingFace...\n")
     sys.stdout.flush()
 
     meta  = repo_info(repo_id, files_metadata=True)
@@ -401,8 +394,8 @@ EOF
         WAITED=$((WAITED + 2))
     done
 
-    kill "$STREAM_PID" 2>/dev/null
-    wait "$STREAM_PID" 2>/dev/null
+    kill "$STREAM_PID" 2>/dev/null || true
+    wait "$STREAM_PID" 2>/dev/null || true   # exits 143 after kill; must not trip set -e
     echo ""
 
     # Read hotkey from config for display
