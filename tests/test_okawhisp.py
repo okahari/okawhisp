@@ -196,3 +196,17 @@ def test_torch_not_in_requirements(root):
     lines = (root / "requirements.txt").read_text().splitlines()
     pkgs = [ln.split("#")[0].split(";")[0].strip().lower() for ln in lines]
     assert not any(p == "torch" or p.startswith(("torch=", "torch>", "torch<")) for p in pkgs)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("CUDA failed with error out of memory", True),
+        ("parallel_for failed: cudaErrorInvalidDevice: invalid device ordinal", True),
+        ("CUDA out of memory. Tried to allocate 20.00 MiB", True),
+        ("Library libcublas.so.12 is not found or cannot be loaded", False),
+        ("Invalid input features shape", False),
+    ],
+)
+def test_gpu_failure_detection(ow, message, expected):
+    assert ow._is_gpu_failure(RuntimeError(message)) is expected

@@ -792,6 +792,17 @@ def notify(title, message, urgency="normal"):
         pass
 
 
+def _is_gpu_failure(exc: BaseException) -> bool:
+    """True for CUDA errors that the CPU fallback can work around.
+
+    Besides a plain "out of memory", CTranslate2 often reports a full GPU as
+    "parallel_for failed: cudaErrorInvalidDevice: invalid device ordinal"
+    (seen while a game used most of the VRAM).
+    """
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerror" in msg or "cuda failed" in msg
+
+
 def _gpu_memory_summary() -> str:
     """Short 'used/total + top GPU consumers' line from nvidia-smi, or ''."""
     try:
@@ -2158,7 +2169,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
     except Exception as e:
         log.error(f"  [7] ❌ Transcription error: {e}")
         text = None
-        if "out of memory" in str(e).lower():
+        if engine_type != "api" and _is_gpu_failure(e):
             gpu = _gpu_memory_summary()
             if gpu:
                 log.error(f"  [7]    GPU memory: {gpu}")
