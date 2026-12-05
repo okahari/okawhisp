@@ -291,8 +291,11 @@ def _load_whisper_model(model_cls, model_size, **kwargs):
     """
     try:
         return model_cls(model_size, local_files_only=True, **kwargs)
-    except Exception as ex:
-        log.info(f"  Model '{model_size}' not in local cache ({ex.__class__.__name__}) — downloading once...")
+    except FileNotFoundError:
+        # huggingface_hub.errors.LocalEntryNotFoundError (a FileNotFoundError):
+        # the model is not cached yet.  Any other error (e.g. CUDA OOM) is
+        # re-raised and must not trigger a download.
+        log.info(f"  Model '{model_size}' not in local cache — downloading once...")
         return model_cls(model_size, **kwargs)
 
 

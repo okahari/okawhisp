@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "okawhisp"
 version = "1.0.0"
@@ -10,6 +14,9 @@ requires-python = ">=3.10"
 [project.urls]
 Homepage = "https://github.com/okahari/okawhisp"
 Issues = "https://github.com/okahari/okawhisp/issues"
+
+[tool.setuptools]
+py-modules = ["okawhisp", "okawhispctl"]
 
 [tool.ruff]
 line-length = 120

@@ -154,3 +154,33 @@ def test_config_example_is_valid_toml(root):
     for trig in cfg.get("actions", {}).get("triggers", []):
         assert trig.get("name")
         assert trig.get("command")
+
+
+# ── Offline model loading ──────────────────────────────────────────────────
+
+class _FakeModel:
+    calls: list = []
+
+    def __init__(self, size, local_files_only=False, **kwargs):
+        type(self).calls.append(local_files_only)
+        if local_files_only:
+            raise type(self).error
+
+
+def test_model_loads_from_cache_first_then_downloads_once(ow):
+    class Missing(_FakeModel):
+        calls = []
+        error = FileNotFoundError("not cached")
+
+    ow._load_whisper_model(Missing, "tiny", device="cpu")
+    assert Missing.calls == [True, False]
+
+
+def test_model_load_error_does_not_trigger_download(ow):
+    class Broken(_FakeModel):
+        calls = []
+        error = RuntimeError("CUDA failed with error out of memory")
+
+    with pytest.raises(RuntimeError):
+        ow._load_whisper_model(Broken, "large-v3", device="cuda")
+    assert Broken.calls == [True]
