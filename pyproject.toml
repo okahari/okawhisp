@@ -1,0 +1,25 @@
+[project]
+name = "okawhisp"
+version = "1.0.0"
+description = "Local voice typing for Linux — speak and your words appear in any window"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "okahari" }]
+requires-python = ">=3.10"
+
+[project.urls]
+Homepage = "https://github.com/okahari/okawhisp"
+Issues = "https://github.com/okahari/okawhisp/issues"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "UP"]
+ignore = [
+    "UP006", "UP035",  # keep typing style consistent with existing code
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

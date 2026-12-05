@@ -1,0 +1,156 @@
+import time
+import wave
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    import tomli as tomllib
+
+import pytest
+
+
+# ── Duration parsing (okawhisp watch duration 5m) ──────────────────────────
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("60", 60),
+        ("45s", 45),
+        ("5m", 300),
+        ("1.5h", 5400),
+        (" 2M ", 120),
+        ("0", 0),
+        ("", None),
+        (None, None),
+        ("abc", None),
+        ("5x", None),
+    ],
+)
+def test_parse_duration(ow, raw, expected):
+    assert ow._parse_duration_to_seconds(raw) == expected
+
+
+def test_watch_set_duration_activates_and_expires(ow):
+    ok, _ = ow._watch_set_duration("5m")
+    assert ok
+    assert ow.WATCH_ACTIVE is True
+    assert ow.WATCH_UNTIL_TS == pytest.approx(time.time() + 300, abs=2)
+
+    ok, _ = ow._watch_set_duration("0")
+    assert ok
+    assert ow.WATCH_ACTIVE is False
+    assert ow.WATCH_UNTIL_TS is None
+
+
+def test_watch_set_duration_rejects_garbage(ow):
+    ok, msg = ow._watch_set_duration("soon")
+    assert not ok
+    assert "invalid" in msg
+
+
+# ── Trigger matching ───────────────────────────────────────────────────────
+
+TRIGGERS = [
+    {"name": "disable_watch", "match": ["mic off", "stop listening"], "command": "true"},
+    {"name": "type_to_active", "match": ["type here"], "command": "true"},
+]
+
+
+def test_match_trigger_by_phrase(ow):
+    ow.ACTION_TRIGGERS = TRIGGERS
+    trig, phrase = ow._match_trigger("okay, mic off please", source="watch")
+    assert trig["name"] == "disable_watch"
+    assert phrase == "mic off"
+
+
+def test_match_trigger_none(ow):
+    ow.ACTION_TRIGGERS = TRIGGERS
+    assert ow._match_trigger("just some dictated sentence", source="watch") == (None, None)
+
+
+def test_match_trigger_active_intent_in_watch_mode(ow):
+    ow.ACTION_TRIGGERS = TRIGGERS
+    trig, phrase = ow._match_trigger("schreib das hier ins fenster", source="watch")
+    assert trig["name"] == "type_to_active"
+    assert phrase == "__active_intent__"
+
+
+def test_match_trigger_context_intent_only_in_watch_mode(ow):
+    """With CONTEXT_MATCH_WATCH_ONLY (default) fuzzy intents don't fire on key recordings."""
+    ow.ACTION_TRIGGERS = TRIGGERS
+    assert ow.CONTEXT_MATCH_WATCH_ONLY is True
+    assert ow._match_trigger("schreib das hier ins fenster", source="record") == (None, None)
+
+
+def test_trigger_prompt_terms_are_unique_case_insensitive(ow):
+    ow.ACTION_TRIGGERS = [
+        {"name": "a", "match": ["Mic Off", "stop"]},
+        {"name": "b", "match": ["mic off", " ", "Stop", "go"]},
+    ]
+    assert ow._build_trigger_prompt_terms() == ["Mic Off", "stop", "go"]
+
+
+# ── Trigger execution ──────────────────────────────────────────────────────
+
+def test_run_action_trigger_exports_text_env(ow, tmp_path):
+    out = tmp_path / "env.txt"
+    trig = {
+        "name": "dump",
+        "command": "/bin/sh",
+        "args": ["-c", f'printf "%s|%s|%s" "$OKAWHISP_TEXT" "$OKAWISP_TEXT" "$OKAWHISP_TRIGGER" > {out}'],
+    }
+    ok, msg = ow._run_action_trigger(trig, "hello world")
+    assert ok, msg
+    assert out.read_text() == "hello world|hello world|dump"
+
+
+def test_run_action_trigger_min_chars(ow):
+    trig = {"name": "x", "command": "true", "min_chars": 10}
+    ok, msg = ow._run_action_trigger(trig, "short")
+    assert not ok
+    assert "min_chars" in msg
+
+
+def test_run_action_trigger_without_command(ow):
+    ok, msg = ow._run_action_trigger({"name": "x"}, "text")
+    assert not ok
+    assert "no command" in msg
+
+
+def test_run_action_trigger_nonzero_exit(ow):
+    ok, msg = ow._run_action_trigger({"name": "x", "command": "false"}, "text")
+    assert not ok
+    assert msg == "exit=1"
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def test_wav_duration(ow, tmp_path):
+    path = tmp_path / "half_second.wav"
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 8000)
+    assert ow._wav_duration(str(path)) == pytest.approx(0.5)
+
+
+def test_wav_duration_invalid_file(ow, tmp_path):
+    path = tmp_path / "not_a.wav"
+    path.write_text("nope")
+    assert ow._wav_duration(str(path)) is None
+
+
+def test_import_has_no_logging_side_effects(ow):
+    assert ow.log.handlers == []
+
+
+# ── Shipped config ─────────────────────────────────────────────────────────
+
+def test_config_example_is_valid_toml(root):
+    cfg = tomllib.loads((root / "config.example.toml").read_text())
+    assert cfg["recording"]["key"]
+    assert "vad" in cfg
+    for trig in cfg.get("actions", {}).get("triggers", []):
+        assert trig.get("name")
+        assert trig.get("command")

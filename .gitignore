@@ -12,3 +12,5 @@ config.toml
 # Editor / tool artifacts
 .claude/
 *.bak
+.pytest_cache/
+.ruff_cache/

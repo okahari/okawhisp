@@ -1,0 +1,6 @@
+# Lightweight dev/CI dependencies (no torch / no GPU needed for the tests)
+numpy
+pytest
+ruff
+shellcheck-py
+tomli; python_version < "3.11"
