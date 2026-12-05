@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-# Requirements: numpy, faster-whisper, silero-vad>=6.0, torch, pynput
+# Python requirements: see requirements.txt (installed into a venv by install.sh)
 # System: parec (pulseaudio-utils) for audio capture
-# Install via: python3 -m pip install --user numpy faster-whisper silero-vad torch pynput
 """
 OkaWhisp - System-Level Voice-to-Text for Any Window
 =====================================================
@@ -43,13 +42,10 @@ import os
 
 import shutil
 
-if not shutil.which("parec"):
-    print("❌ parec not found. Run: sudo apt install pulseaudio-utils")
-    sys.exit(1)
 try:
     import numpy as np
 except ImportError:
-    print("❌ NumPy not installed. Run: pip install --user numpy")
+    print("❌ NumPy not installed. Re-run install.sh (installs all Python deps into a venv).")
     sys.exit(1)
 import io
 import wave
@@ -61,7 +57,6 @@ import queue as _queue_mod
 import select
 import selectors
 from pathlib import Path
-from datetime import datetime
 try:
     import tomllib          # Python 3.11+
 except ImportError:
@@ -76,7 +71,6 @@ warnings.filterwarnings("ignore")
 # ─── Logging Setup ───────────────────────────────────────────────
 
 LOG_FILE = os.path.expanduser("~/.local/share/okawhisp/okawhisp.log")
-os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 _log_formatter = logging.Formatter(
     fmt="%(asctime)s.%(msecs)03d  %(levelname)-7s  %(message)s",
@@ -86,18 +80,25 @@ _log_formatter = logging.Formatter(
 log = logging.getLogger("okawhisp")
 log.setLevel(logging.DEBUG)
 
-# File handler (rotating: max 2MB, 3 backups)
-from logging.handlers import RotatingFileHandler
-_fh = RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
-_fh.setFormatter(_log_formatter)
-_fh.setLevel(logging.DEBUG)
-log.addHandler(_fh)
 
-# Console handler (INFO+ only)
-_ch = logging.StreamHandler(sys.stdout)
-_ch.setFormatter(_log_formatter)
-_ch.setLevel(logging.INFO)
-log.addHandler(_ch)
+def _setup_logging():
+    """Attach file (rotating, DEBUG) and console (INFO) handlers.
+
+    Called from main() so that importing this module (e.g. in tests) has no
+    side effects on the user's home directory.
+    """
+    from logging.handlers import RotatingFileHandler
+    if log.handlers:
+        return
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    fh = RotatingFileHandler(LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    fh.setFormatter(_log_formatter)
+    fh.setLevel(logging.DEBUG)
+    log.addHandler(fh)
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setFormatter(_log_formatter)
+    ch.setLevel(logging.INFO)
+    log.addHandler(ch)
 
 # ─── Configuration ───────────────────────────────────────────────
 
@@ -278,13 +279,21 @@ def load_model_faster_whisper(model_size, device):
     from faster_whisper import WhisperModel
 
     compute_type = "float16" if device == "cuda" else "int8"
-    m = WhisperModel(
-        model_size,
-        device=device,
-        compute_type=compute_type,
-        cpu_threads=4,
-    )
-    return m
+    return _load_whisper_model(WhisperModel, model_size, device=device,
+                               compute_type=compute_type, cpu_threads=4)
+
+
+def _load_whisper_model(model_cls, model_size, **kwargs):
+    """Load from the local Hugging Face cache first (no network access).
+
+    Only if the model is not cached yet is it downloaded once.  This keeps
+    the daemon fully offline after installation.
+    """
+    try:
+        return model_cls(model_size, local_files_only=True, **kwargs)
+    except Exception as ex:
+        log.info(f"  Model '{model_size}' not in local cache ({ex.__class__.__name__}) — downloading once...")
+        return model_cls(model_size, **kwargs)
 
 
 def load_model_openai_whisper(model_size, device):
@@ -386,8 +395,9 @@ def transcribe_on_cpu(audio_np):
         if _cpu_model is None:
             from faster_whisper import WhisperModel
             t0 = time.time()
-            _cpu_model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8",
-                                      cpu_threads=CPU_FALLBACK_THREADS)
+            _cpu_model = _load_whisper_model(WhisperModel, MODEL_SIZE, device="cpu",
+                                             compute_type="int8",
+                                             cpu_threads=CPU_FALLBACK_THREADS)
             log.info(f"  🧮 CPU fallback model '{MODEL_SIZE}' loaded in {time.time() - t0:.1f}s")
         try:
             return _run_faster_whisper(_cpu_model, audio_np)
@@ -1110,9 +1120,9 @@ def _diagnose_mic_failure():
         is_hdmi_sink = "hdmi" in default_sink.lower()
         log.warning(f"  [DIAG] Default sink: {default_sink}")
         if is_hdmi_sink and "bluez" in default_src:
-            log.warning(f"  [DIAG] ⚠ BT mic selected but output on HDMI — HFP profile likely broken")
+            log.warning("  [DIAG] ⚠ BT mic selected but output on HDMI — HFP profile likely broken")
         elif not is_bt_sink and "bluez" in default_src:
-            log.warning(f"  [DIAG] ⚠ BT mic selected but output not on BT — profile mismatch possible")
+            log.warning("  [DIAG] ⚠ BT mic selected but output not on BT — profile mismatch possible")
 
         # BT connection state via bluetoothctl
         if "bluez" in default_src:
@@ -1377,13 +1387,13 @@ def _read_chunk(stream, n_samples: int, timeout: float = 5.0) -> bytes:
     while len(buf) < n_bytes:
         remaining = deadline - time.time()
         if remaining <= 0:
-            raise IOError(f"Audio read timeout ({timeout}s) — mic not delivering data")
+            raise OSError(f"Audio read timeout ({timeout}s) — mic not delivering data")
         ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
         if not ready:
             continue
         chunk = os.read(fd, n_bytes - len(buf))
         if not chunk:
-            raise IOError("Audio stream ended (parec terminated)")
+            raise OSError("Audio stream ended (parec terminated)")
         buf += chunk
     return buf
 
@@ -1588,9 +1598,14 @@ def _run_action_trigger(trig, text, raw_text=None):
         return False, "trigger has no command"
 
     env = os.environ.copy()
-    env["OKAWISP_TEXT"] = text or ""
-    env["OKAWISP_TEXT_RAW"] = raw_text if raw_text is not None else (text or "")
-    env["OKAWISP_TRIGGER"] = trig.get("name", "")
+    values = {
+        "TEXT": text or "",
+        "TEXT_RAW": raw_text if raw_text is not None else (text or ""),
+        "TRIGGER": trig.get("name", ""),
+    }
+    for key, value in values.items():
+        env[f"OKAWHISP_{key}"] = value
+        env[f"OKAWISP_{key}"] = value   # legacy misspelling, kept for existing configs
 
     min_chars = trig.get("min_chars")
     if isinstance(min_chars, int) and len((text or "").strip()) < min_chars:
@@ -1713,7 +1728,7 @@ def _control_server_loop():
         while not should_exit:
             try:
                 conn, _ = srv.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except Exception:
                 continue
@@ -1953,7 +1968,7 @@ def do_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
     ptt_mode: If True, Push-to-Talk mode (stop on key release, send with Enter)
     skip_start_sound: If True, start sound was already played (PTT mode)
     """
-    global _ptt_stop_requested, WATCH_SUSPENDED, WATCH_ACTIVE
+    global _ptt_stop_requested, WATCH_SUSPENDED, WATCH_ACTIVE, WATCH_UNTIL_TS
 
     if not _recording_lock.acquire(blocking=False):
         log.debug("Hotkey ignored — recording already running (lock held)")
@@ -2023,7 +2038,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         _open_audio_stream()
 
     # ── 2. Device readiness check (wait for Bluetooth reconnect) ───
-    log.info(f"  [2] Checking if microphone delivers real data...")
+    log.info("  [2] Checking if microphone delivers real data...")
     mic_ready = _check_mic_ready(max_wait_s=3.0)
     log.info(f"  [2] Mic-Ready: {mic_ready} | Device: {_mic_device_info()}")
 
@@ -2376,8 +2391,8 @@ def listen_keyboard_hotkey(hotkey):
                 thread.start()
 
         print(f"  🎹 Hotkey: {hotkey}")
-        print(f"  📍 Method: pynput (global keyboard listener)")
-        print(f"  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
+        print("  📍 Method: pynput (global keyboard listener)")
+        print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
 
         # Retry loop: restart listener if X11 connection breaks
         # (e.g. screen lock, display manager restart, Xlib broken pipe)
@@ -2455,8 +2470,8 @@ def listen_evdev_hotkey(hotkey):
         return False
 
     print(f"  🎹 Hotkey: {hotkey}")
-    print(f"  📍 Method: evdev (raw /dev/input, Wayland-safe)")
-    print(f"  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
+    print("  📍 Method: evdev (raw /dev/input, Wayland-safe)")
+    print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
     log.info(f"  📍 evdev: monitoring {len(keyboards)} keyboard device(s)")
 
     ptt_state = {
@@ -2556,13 +2571,13 @@ def listen_evdev_hotkey(hotkey):
 
 def listen_xbindkeys_hotkey(hotkey):
     """Fallback: Enter-based input"""
-    print(f"  ⚠️  pynput not installed.")
-    print(f"  Install: pip install pynput")
+    print("  ⚠️  pynput not installed.")
+    print("  Install: pip install pynput")
     print()
 
     while not should_exit:
         try:
-            input(f"  ⏎  Press ENTER to record (Ctrl+C to exit)... ")
+            input("  ⏎  Press ENTER to record (Ctrl+C to exit)... ")
             thread = threading.Thread(target=do_voice_input, daemon=True)
             thread.start()
             thread.join()
@@ -2581,6 +2596,11 @@ def main():
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
     global CPU_FALLBACK_MAX_S
+
+    _setup_logging()
+    if not shutil.which("parec"):
+        print("❌ parec not found. Install pulseaudio-utils (Debian/Ubuntu/Fedora) or libpulse (Arch).")
+        sys.exit(1)
 
     # ── Load config file (defaults) ──────────────────────────────
     cfg = load_config()
@@ -2730,9 +2750,9 @@ Config file: ~/.config/okawhisp/config.toml
     # xdotool is essential for typing — check early, before spending time on model download.
     try:
         subprocess.run(['xdotool', '--version'], capture_output=True, check=True)
-        print(f"  ✅ xdotool available")
+        print("  ✅ xdotool available")
     except (subprocess.CalledProcessError, FileNotFoundError):
-        print(f"  ❌ xdotool not found! Install via: sudo apt install xdotool")
+        print("  ❌ xdotool not found! Install via: sudo apt install xdotool")
         sys.exit(1)
 
     # Wayland: xdotool/XTEST can't reach native Wayland clients (e.g. gnome-terminal),
@@ -2742,13 +2762,13 @@ Config file: ~/.config/okawhisp/config.toml
     if session_type == "wayland":
         missing = [t for t in ("ydotool", "wl-copy", "wl-paste") if not shutil.which(t)]
         if not missing:
-            print(f"  ✅ Wayland detected — typing via clipboard+paste (wl-copy + ydotool)")
+            print("  ✅ Wayland detected — typing via clipboard+paste (wl-copy + ydotool)")
             if not os.path.exists("/tmp/.ydotool_socket"):
-                print(f"  ⚠️  ydotoold socket not found — typing may be unreliable. Check: systemctl --user status ydotoold")
+                print("  ⚠️  ydotoold socket not found — typing may be unreliable. Check: systemctl --user status ydotoold")
                 log.warning("  ydotoold socket missing — typing may silently fail")
         else:
             print(f"  ⚠️  Wayland detected, but missing: {', '.join(missing)} — typing will likely fail.")
-            print(f"     Install via: sudo apt install ydotool ydotoold wl-clipboard")
+            print("     Install via: sudo apt install ydotool ydotoold wl-clipboard")
             log.warning(f"  Wayland session detected, missing tools: {', '.join(missing)}")
     print()
 
@@ -2761,11 +2781,11 @@ Config file: ~/.config/okawhisp/config.toml
             gpu_name = torch.cuda.get_device_name(0)
             print(f"  🖥️  GPU: {gpu_name}")
         else:
-            print(f"  ⚠️  No CUDA GPU found, using CPU")
+            print("  ⚠️  No CUDA GPU found, using CPU")
     except ImportError:
         if engine_type == "faster":
             device = "cuda"  # faster-whisper checks itself
-        print(f"  ⚠️  PyTorch not available, engine decides device")
+        print("  ⚠️  PyTorch not available, engine decides device")
 
     # Check if whisper-server is already running (then no local loading needed)
     _server_available = False
@@ -2782,16 +2802,16 @@ Config file: ~/.config/okawhisp/config.toml
         api_host = WHISPER_API_BASE_URL.split("/")[2] if "//" in WHISPER_API_BASE_URL else WHISPER_API_BASE_URL
         print(f"  🌐 API-Engine: {api_host} (Model: {WHISPER_API_MODEL})")
         if not WHISPER_API_KEY:
-            print(f"  ⚠️  No API key set — set OPENAI_API_KEY or use --api-key")
+            print("  ⚠️  No API key set — set OPENAI_API_KEY or use --api-key")
     elif _server_available:
         print(f"  ✅ whisper-server reachable ({WHISPER_SERVER_URL}) — no local model needed")
-        print(f"  🔗 Using server GPU for transcription")
+        print("  🔗 Using server GPU for transcription")
     else:
         # Load Whisper model locally
         print(f"  📦 Loading Whisper model '{MODEL_SIZE}' ({engine_type} engine)...")
         if MODEL_SIZE in ["large-v3", "medium"]:
-            print(f"     ⏳ First download: ~2-3 GB, this may take a few minutes...")
-        print(f"     Progress may not be visible, please be patient.")
+            print("     ⏳ First download: ~2-3 GB, this may take a few minutes...")
+        print("     Progress may not be visible, please be patient.")
         load_start = time.time()
         try:
             if engine_type == "faster":
@@ -2807,7 +2827,7 @@ Config file: ~/.config/okawhisp/config.toml
                     model = load_model_faster_whisper(MODEL_SIZE, "cpu")
                 else:
                     model = load_model_openai_whisper(MODEL_SIZE, "cpu")
-                print(f"  ✅ Model loaded (CPU Fallback)")
+                print("  ✅ Model loaded (CPU Fallback)")
             except Exception as e2:
                 print(f"  ❌ Model could not be loaded: {e2}")
                 sys.exit(1)
@@ -2816,20 +2836,20 @@ Config file: ~/.config/okawhisp/config.toml
 
     # Load silero-vad
     if VAD_ENABLED:
-        print(f"  📦 Loading silero-vad model...")
+        print("  📦 Loading silero-vad model...")
         vad_start = time.time()
         load_vad_model()
         if _vad_model is not None:
             print(f"  ✅ silero-vad loaded ({time.time() - vad_start:.1f}s)")
         else:
-            print(f"  ⚠️  silero-vad not available → RMS-Fallback active")
+            print("  ⚠️  silero-vad not available → RMS-Fallback active")
     print()
 
     # Whisper warmup — first CUDA inference compiles kernels (3–8s).
     # Run a tiny silent dummy through transcribe_faster_whisper now so the
     # first real speech segment is not dropped.
     if engine_type in ("faster", "api") or _server_available:
-        print(f"  🔥 Warming up Whisper (first CUDA run)...", end=" ", flush=True)
+        print("  🔥 Warming up Whisper (first CUDA run)...", end=" ", flush=True)
         try:
             _warmup_audio = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
             transcribe_faster_whisper(_warmup_audio)
@@ -2837,7 +2857,7 @@ Config file: ~/.config/okawhisp/config.toml
         except Exception as _we:
             print(f"skipped ({_we})")
     elif engine_type == "openai" and model is not None:
-        print(f"  🔥 Warming up Whisper (first CUDA run)...", end=" ", flush=True)
+        print("  🔥 Warming up Whisper (first CUDA run)...", end=" ", flush=True)
         try:
             import torch
             _warmup_audio = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
@@ -2852,7 +2872,7 @@ Config file: ~/.config/okawhisp/config.toml
                  else f"RMS (threshold={SILENCE_THRESHOLD}, silence={SILENCE_DURATION}s)"
     print()
     print("─" * 60)
-    print(f"  ⚙️  Configuration:")
+    print("  ⚙️  Configuration:")
     if engine_type == "api":
         api_host = WHISPER_API_BASE_URL.split("/")[2] if "//" in WHISPER_API_BASE_URL else WHISPER_API_BASE_URL
         print(f"     Engine:      api  ({api_host})")
@@ -2885,10 +2905,10 @@ Config file: ~/.config/okawhisp/config.toml
     print()
     print("  ┌─────────────────────────────────────────────────┐")
     print(f"  │  Press [{args.key}] to record                │")
-    print(f"  │  Speak → Silence → Auto-stop → Type       │")
-    print(f"  │  Text is typed into the active window             │")
-    print(f"  │                                                 │")
-    print(f"  │  Ctrl+C to exit                                 │")
+    print("  │  Speak → Silence → Auto-stop → Type       │")
+    print("  │  Text is typed into the active window             │")
+    print("  │                                                 │")
+    print("  │  Ctrl+C to exit                                 │")
     print("  └─────────────────────────────────────────────────┘")
     print()
 

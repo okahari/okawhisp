@@ -11,6 +11,12 @@ from pathlib import Path
 SOCKET_PATH = str(Path.home() / ".local" / "share" / "okawhisp" / "control.sock")
 SERVICE_PATH = Path.home() / ".config" / "systemd" / "user" / "okawhisp.service"
 CONFIG_PATH = Path.home() / ".config" / "okawhisp" / "config.toml"
+VENV_PYTHON = Path.home() / ".local" / "share" / "okawhisp" / "venv" / "bin" / "python"
+
+
+def _runtime_python() -> str:
+    """Python interpreter of the daemon: the installer's venv, else the current one."""
+    return str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
 
 
 def send(req: dict):
@@ -87,11 +93,14 @@ def _cache_present(engine: str, model: str):
 
 
 def _engine_available(engine: str):
-    if engine == "openai":
-        return importlib.util.find_spec("whisper") is not None
-    if engine == "faster":
-        return importlib.util.find_spec("faster_whisper") is not None
-    return False
+    """Check the engine's package in the daemon's interpreter (the venv), not ours."""
+    module = {"openai": "whisper", "faster": "faster_whisper"}.get(engine)
+    if module is None:
+        return False
+    if _runtime_python() == sys.executable:
+        return importlib.util.find_spec(module) is not None
+    probe = f"import importlib.util, sys; sys.exit(importlib.util.find_spec({module!r}) is None)"
+    return subprocess.run([_runtime_python(), "-c", probe], check=False).returncode == 0
 
 
 def model_status():
@@ -118,7 +127,7 @@ def model_status():
 
 
 def _print_model_status(resp: dict):
-    print("OkaWisp Model Status")
+    print("OkaWhisp Model Status")
     print(f"- Active: {resp.get('activeEngine')} / {resp.get('activeModel')}")
     print(f"- Service file: {resp.get('serviceFile')}")
     print("- Engines:")
@@ -150,7 +159,7 @@ def model_pull(engine: str, model: str):
     else:
         return {"ok": False, "message": f"unsupported engine: {engine}"}
 
-    proc = subprocess.run(["python3", "-c", code], text=True)
+    proc = subprocess.run([_runtime_python(), "-c", code], text=True, check=False)
     return {"ok": proc.returncode == 0, "engine": engine, "model": model, "exit": proc.returncode}
 
 
