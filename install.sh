@@ -162,6 +162,20 @@ fi
 echo ""
 info "Installing Python dependencies into the venv (first run downloads ~2-5 GB, mostly PyTorch)..."
 echo ""
+# PyTorch first, from the matching index:
+#  - NVIDIA GPU: CUDA 12 build. faster-whisper's CTranslate2 needs the CUDA 12
+#    cuBLAS/cuDNN libraries that this build ships; the default PyPI wheel is
+#    built for CUDA 13 and breaks GPU transcription ("libcublas.so.12 not found").
+#  - No NVIDIA GPU: CPU-only build (much smaller download).
+if command -v nvidia-smi &>/dev/null && nvidia-smi -L &>/dev/null; then
+    TORCH_INDEX="https://download.pytorch.org/whl/cu126"
+else
+    TORCH_INDEX="https://download.pytorch.org/whl/cpu"
+fi
+info "Installing PyTorch from $TORCH_INDEX"
+"$VENV_PY" -m pip install --upgrade torch --index-url "$TORCH_INDEX" \
+    || err "Installing PyTorch failed (see output above)."
+# The rest from PyPI. Default upgrade strategy (only-if-needed) keeps the torch build above.
 "$VENV_PY" -m pip install --upgrade -r "$INSTALL_DIR/requirements.txt" \
     || err "Installing Python dependencies failed (see output above)."
 echo ""

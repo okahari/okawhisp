@@ -184,3 +184,15 @@ def test_model_load_error_does_not_trigger_download(ow):
     with pytest.raises(RuntimeError):
         ow._load_whisper_model(Broken, "large-v3", device="cuda")
     assert Broken.calls == [True]
+
+
+def test_torch_not_in_requirements(root):
+    """torch must come from the PyTorch CUDA 12 index (install.sh), never from PyPI.
+
+    The default PyPI wheel targets CUDA 13 and breaks CTranslate2 GPU inference
+    ("libcublas.so.12 is not found"); listing it here would let `pip install -U -r`
+    upgrade it.
+    """
+    lines = (root / "requirements.txt").read_text().splitlines()
+    pkgs = [ln.split("#")[0].split(";")[0].strip().lower() for ln in lines]
+    assert not any(p == "torch" or p.startswith(("torch=", "torch>", "torch<")) for p in pkgs)

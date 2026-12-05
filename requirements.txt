@@ -1,6 +1,9 @@
 # Runtime dependencies — installed into ~/.local/share/okawhisp/venv by install.sh
 numpy
-torch                 # required by silero-vad; also provides CUDA runtime libs
+# torch is NOT listed here on purpose: install.sh installs it from the PyTorch index
+# (CUDA 12 build for NVIDIA GPUs, CPU build otherwise). The default PyPI wheel targets
+# CUDA 13, whose libraries CTranslate2 (faster-whisper) cannot use.
+# Manual setup: pip install torch --index-url https://download.pytorch.org/whl/cu126
 faster-whisper>=1.0
 silero-vad>=6.0
 pynput                # X11 hotkey listener

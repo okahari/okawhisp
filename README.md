@@ -174,7 +174,7 @@ shellcheck -S warning install.sh okawhisp-launcher.sh
 pytest
 ```
 
-The tests cover config parsing, trigger matching and helpers; they need neither a GPU nor PyTorch. Run the daemon from a checkout with `python3 okawhisp.py` (needs the runtime dependencies from `requirements.txt`).
+The tests cover config parsing, trigger matching and helpers; they need neither a GPU nor PyTorch. Run the daemon from a checkout with `python3 okawhisp.py`. It needs the runtime dependencies: `pip install torch --index-url https://download.pytorch.org/whl/cu126` (CUDA 12 build — the default PyPI wheel targets CUDA 13, which faster-whisper cannot use) and `pip install -r requirements.txt`.
 
 Issues and pull requests are welcome.
 
