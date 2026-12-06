@@ -27,6 +27,9 @@ min_silence_ms = 2500   # ms of silence after speech before stopping
 [sounds]
 # start = "/path/to/start.wav"  # custom start sound (optional)
 # stop  = "/path/to/stop.wav"   # custom stop sound (optional)
+# keep_output_awake = true       # play inaudible silence so the speaker never sleeps;
+#                                 # otherwise sleeping outputs (HDMI, Bluetooth, after
+#                                 # resume) cut off the start of the feedback sounds
 
 # ── API Engine (--engine api) ───────────────────────────────────
 # Use any OpenAI-compatible transcription API instead of a local model.

@@ -143,6 +143,12 @@ VAD_CHUNK_SAMPLES  = 512    # silero requires exactly 512 samples at 16kHz (32ms
 _SOUND_DIR = Path.home() / ".local" / "share" / "okawhisp" / "sounds"
 CUSTOM_RECORD_START_SOUND = str(_SOUND_DIR / "start.mp3") if (_SOUND_DIR / "start.mp3").exists() else None
 CUSTOM_RECORD_END_SOUND = str(_SOUND_DIR / "stop.mp3") if (_SOUND_DIR / "stop.mp3").exists() else None
+# Keep the default output device awake with an inaudible silent stream.
+# Sinks that wake from suspend (HDMI monitors, Bluetooth speakers, USB DACs,
+# especially after resume from sleep) drop the first ~0.5–1 s of audio, which
+# swallows the short start sound completely.  [sounds] keep_output_awake = false
+# turns this off.
+KEEP_OUTPUT_AWAKE = True
 
 # ── OpenAI-compatible API (engine=api) ───────────────────────────
 # Works with: OpenAI, Groq, local whisper.cpp server, etc.
@@ -548,6 +554,53 @@ def _wav_duration(path: str) -> float | None:
             return wf.getnframes() / float(wf.getframerate())
     except Exception:
         return None
+
+
+def _pdeathsig_term():
+    """preexec_fn: let the kernel terminate the child when the daemon dies."""
+    try:
+        cdll.LoadLibrary("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except OSError:
+        pass
+
+
+def _output_keepalive_loop():
+    """Play digital silence to the default sink for as long as the daemon runs.
+
+    The stream has no fixed target, so PipeWire/PulseAudio moves it along when
+    the default output changes (e.g. a Bluetooth speaker connects).  If pacat
+    exits (audio server restart, resume from sleep) it is restarted.
+    """
+    cmd = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=8000", "--channels=1",
+           "--latency-msec=500", "--client-name=OkaWhisp",
+           "--stream-name=OkaWhisp keeps output awake (silence)",
+           "--property=media.role=event"]
+    failures = 0
+    while not should_exit:
+        started = time.monotonic()
+        try:
+            with open("/dev/zero", "rb") as zero:
+                proc = subprocess.Popen(cmd, stdin=zero, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE, preexec_fn=_pdeathsig_term)
+                if failures == 0:
+                    log.info("  🔈 Output keep-alive running (silent stream keeps the speaker awake)")
+                _, err = proc.communicate()
+        except FileNotFoundError:
+            log.warning("  🔈 pacat not found — output keep-alive disabled (start sounds may be cut off)")
+            return
+        except Exception as e:
+            err = str(e).encode()
+        if should_exit:
+            return
+        failures = failures + 1 if time.monotonic() - started < 10 else 1
+        log.warning(f"  🔈 Output keep-alive stopped ({(err or b'').decode(errors='replace').strip() or 'no error'})"
+                    " — restarting")
+        time.sleep(min(30, 2 * failures))
+
+
+def start_output_keepalive():
+    if KEEP_OUTPUT_AWAKE:
+        threading.Thread(target=_output_keepalive_loop, daemon=True, name="output-keepalive").start()
 
 
 def _spawn_paplay(path: str, label: str, blocking: bool = False) -> bool:
@@ -2605,7 +2658,7 @@ def main():
     global SILENCE_DURATION, SILENCE_THRESHOLD
     global VAD_ENABLED, VAD_THRESHOLD, VAD_MIN_SILENCE_MS
     global INPUT_DEVICE
-    global CUSTOM_RECORD_START_SOUND, CUSTOM_RECORD_END_SOUND
+    global CUSTOM_RECORD_START_SOUND, CUSTOM_RECORD_END_SOUND, KEEP_OUTPUT_AWAKE
     global WHISPER_API_BASE_URL, WHISPER_API_KEY, WHISPER_API_MODEL
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
@@ -2639,6 +2692,9 @@ def main():
     if vad.get("min_silence_ms"):         VAD_MIN_SILENCE_MS = int(vad["min_silence_ms"])
     if sounds.get("start"):               CUSTOM_RECORD_START_SOUND = sounds["start"]
     if sounds.get("stop"):                CUSTOM_RECORD_END_SOUND   = sounds["stop"]
+    if sounds.get("keep_output_awake") is not None:
+        KEEP_OUTPUT_AWAKE = bool(sounds["keep_output_awake"])
+    start_output_keepalive()
     if api_cfg.get("base_url"):           WHISPER_API_BASE_URL = api_cfg["base_url"]
     if api_cfg.get("api_key"):            WHISPER_API_KEY      = api_cfg["api_key"]
     if api_cfg.get("model"):              WHISPER_API_MODEL    = api_cfg["model"]

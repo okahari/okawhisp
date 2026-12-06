@@ -210,3 +210,15 @@ def test_torch_not_in_requirements(root):
 )
 def test_gpu_failure_detection(ow, message, expected):
     assert ow._is_gpu_failure(RuntimeError(message)) is expected
+
+
+def test_output_keepalive_can_be_disabled(ow, monkeypatch):
+    started = []
+    monkeypatch.setattr(ow.threading, "Thread", lambda *a, **k: started.append(k) or type(
+        "T", (), {"start": lambda self: None})())
+    ow.KEEP_OUTPUT_AWAKE = False
+    ow.start_output_keepalive()
+    assert started == []
+    ow.KEEP_OUTPUT_AWAKE = True
+    ow.start_output_keepalive()
+    assert started[0]["name"] == "output-keepalive"
