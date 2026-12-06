@@ -2209,7 +2209,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         return
 
     # ── 7. Transcription ─────────────────────────────────────────
-    log.info(f"  [7] Transcribing ({duration:.1f}s Audio, engine={engine_type})...")
+    log.info(f"  [7] Transcribing ({duration:.1f}s Audio, engine={engine_type}, model={MODEL_SIZE})...")
     t0 = time.time()
     try:
         if engine_type == "api":

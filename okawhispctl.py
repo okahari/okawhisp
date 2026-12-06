@@ -87,8 +87,10 @@ def _cache_present(engine: str, model: str):
         return (Path.home() / ".cache" / "whisper" / f"{model}.pt").exists()
     if engine == "faster":
         hub = Path.home() / ".cache" / "huggingface" / "hub"
-        prefix = f"models--Systran--faster-whisper-{model}"
-        return any(p.name.startswith(prefix) for p in hub.glob("models--Systran--faster-whisper-*") if p.is_dir())
+        name = "large-v3-turbo" if model == "turbo" else model
+        # Systran hosts most models, mobiuslabsgmbh the turbo one; match the exact name
+        # so "large-v3" does not count "large-v3-turbo" as cached.
+        return any(p.is_dir() for p in hub.glob(f"models--*--faster-whisper-{name}"))
     return False
 
 

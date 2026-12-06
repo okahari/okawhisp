@@ -222,3 +222,16 @@ def test_output_keepalive_can_be_disabled(ow, monkeypatch):
     ow.KEEP_OUTPUT_AWAKE = True
     ow.start_output_keepalive()
     assert started[0]["name"] == "output-keepalive"
+
+
+def test_ctl_cache_detects_turbo_and_exact_names(root, tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("okawhispctl", root / "okawhispctl.py")
+    ctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ctl)
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    (hub / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo").mkdir(parents=True)
+    monkeypatch.setattr(ctl.Path, "home", lambda: tmp_path)
+    assert ctl._cache_present("faster", "large-v3-turbo")
+    assert ctl._cache_present("faster", "turbo")
+    assert not ctl._cache_present("faster", "large-v3")
