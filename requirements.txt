@@ -9,4 +9,5 @@ silero-vad>=6.0
 pynput                # X11 hotkey listener
 evdev                 # Wayland hotkey listener (/dev/input)
 huggingface_hub
+dbus-fast             # tray icon (StatusNotifierItem over D-Bus)
 tomli; python_version < "3.11"

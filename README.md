@@ -16,7 +16,8 @@ Speech recognition runs **entirely on your machine** with [Whisper](https://gith
 - **Push-to-talk or toggle** — hold the key while speaking, or tap to start and stop
 - **Automatic stop** when you stop talking (voice activity detection with [silero-vad](https://github.com/snakers4/silero-vad))
 - **GPU-accelerated** (CUDA) — and if the GPU runs out of memory (e.g. while gaming), short recordings are transcribed on the CPU instead
-- **Audio and desktop feedback** — start/stop sounds, notifications on errors
+- **Audio and desktop feedback** — start/stop sounds, a notification with the full transcript, error notifications
+- **Tray icon** — turns red while recording and lists the last 10 transcripts; click one to copy it (handy when text went to the wrong window)
 - **Watch mode** (optional) — always-on listening for spoken commands that run your own scripts
 - **Runs as a systemd user service** — starts with your session, restarts on crash
 

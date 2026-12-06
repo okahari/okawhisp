@@ -139,6 +139,7 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$INSTALL_DIR/sounds"
 # -f: fail on HTTP errors instead of saving an error page as the script
 curl -fsSL "$REPO/okawhisp.py"          -o "$SCRIPT"
 curl -fsSL "$REPO/okawhispctl.py"       -o "$INSTALL_DIR/okawhispctl.py"
+curl -fsSL "$REPO/okawhisp_tray.py"     -o "$INSTALL_DIR/okawhisp_tray.py"
 curl -fsSL "$REPO/requirements.txt"     -o "$INSTALL_DIR/requirements.txt"
 chmod +x "$SCRIPT" "$INSTALL_DIR/okawhispctl.py"
 curl -fsSL "$REPO/sounds/start.mp3"     -o "$INSTALL_DIR/sounds/start.mp3"

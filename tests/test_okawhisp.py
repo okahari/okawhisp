@@ -235,3 +235,80 @@ def test_ctl_cache_detects_turbo_and_exact_names(root, tmp_path, monkeypatch):
     assert ctl._cache_present("faster", "large-v3-turbo")
     assert ctl._cache_present("faster", "turbo")
     assert not ctl._cache_present("faster", "large-v3")
+
+
+def test_gvariant_string_quoting(ow):
+    assert ow._gvariant_str("it's a \\ test\nline") == "'it\\'s a \\\\ test\\nline'"
+
+
+# ── Tray icon ──────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def tray_mod(root):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("okawhisp_tray", root / "okawhisp_tray.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_tray_menu_label_flattens_and_truncates(tray_mod):
+    assert tray_mod.menu_label("hello\n  world") == "hello world"
+    assert tray_mod.menu_label("a_b") == "a__b"
+    label = tray_mod.menu_label("x" * 100, limit=10)
+    assert len(label) == 10 and label.endswith("…")
+
+
+def test_tray_history_and_click_copies_full_text(tray_mod):
+    copied = []
+    tray = tray_mod.Tray(copy=lambda t: copied.append(t) or True)
+    tray._menu = tray_mod._Menu(tray._clicked)
+    tray._menu.LayoutUpdated = lambda *a: None
+    for i in range(12):
+        tray._add(f"transcript {i}")
+    assert len(tray._history) == tray_mod.MAX_ITEMS
+    assert tray._history[0] == "transcript 11"            # newest first
+    tray._copy_and_log(tray._history[2])
+    assert copied == ["transcript 9"]
+
+
+@pytest.mark.parametrize(
+    ("desktop", "urgency", "expected"),
+    [("COSMIC", "normal", "critical"), ("pop:COSMIC", "normal", "critical"),
+     ("GNOME", "normal", "normal"), ("COSMIC", "low", "low"), ("KDE", "critical", "critical")],
+)
+def test_server_urgency(ow, monkeypatch, desktop, urgency, expected):
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", desktop)
+    assert ow._server_urgency(urgency) == expected
+
+
+def test_tray_icon_pixmaps(tray_mod):
+    pix = tray_mod.icon_pixmaps("ready")
+    assert [p[0] for p in pix] == list(tray_mod.ICON_SIZES)
+    w, h, data = pix[-1]
+    assert len(data) == w * h * 4
+    img = tray_mod.render_icon(64, "ready")
+    assert img[0, 0, 3] < 0.05            # transparent corner
+    assert img[32, 32, 3] > 0.95          # opaque centre
+    assert img[32, 1, 0] > 0.9 and img[32, 1, 2] < 0.3   # orange ring at the edge
+    rec = tray_mod.render_icon(64, "recording")
+    assert rec[32, 32, 0] > 0.85 and rec[32, 32, 1] < 0.3  # red centre
+
+
+def test_tray_marks_copied_entry(tray_mod):
+    tray = tray_mod.Tray(copy=lambda t: True)
+    tray._menu = tray_mod._Menu(tray._clicked)
+    tray._menu.LayoutUpdated = lambda *a: None
+    tray._add("first")
+    tray._add("second")
+    tray._copied = "first"
+    tray._rebuild()
+    assert [e["copied"] for e in tray._menu.entries] == [False, True]
+    props = [tray._menu._props(e) for e in tray._menu.entries]
+    assert props[0]["icon-name"].value == tray_mod.COPY_ICON
+    assert "icon-data" in props[1] and "icon-name" not in props[1]
+
+
+def test_tray_check_png_is_valid(tray_mod):
+    data = tray_mod.png_bytes(tray_mod.render_check(32))
+    assert data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB`\x82")

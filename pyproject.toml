@@ -16,7 +16,7 @@ Homepage = "https://github.com/okahari/okawhisp"
 Issues = "https://github.com/okahari/okawhisp/issues"
 
 [tool.setuptools]
-py-modules = ["okawhisp", "okawhispctl"]
+py-modules = ["okawhisp", "okawhispctl", "okawhisp_tray"]
 
 [tool.ruff]
 line-length = 120
@@ -27,6 +27,10 @@ select = ["E9", "F", "B", "UP"]
 ignore = [
     "UP006", "UP035",  # keep typing style consistent with existing code
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# dbus-fast takes D-Bus type signatures ("s", "a(ia{sv})", ...) as string annotations
+"okawhisp_tray.py" = ["F722", "F821", "UP037"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

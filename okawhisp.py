@@ -150,6 +150,13 @@ CUSTOM_RECORD_END_SOUND = str(_SOUND_DIR / "stop.mp3") if (_SOUND_DIR / "stop.mp
 # turns this off.
 KEEP_OUTPUT_AWAKE = True
 
+# ── Desktop feedback ─────────────────────────────────────────────
+NOTIFY_SECONDS = 2         # [notifications] seconds — status notifications ("Recording", ...)
+TRANSCRIPT_NOTIFY_S = 20   # [notifications] transcript_seconds — full-text notification (0 = off)
+TRAY_ENABLED = True        # [tray] enabled — tray icon with the recent transcripts
+_tray = None               # okawhisp_tray.Tray once started
+_last_transcript_notification = 0
+
 # ── OpenAI-compatible API (engine=api) ───────────────────────────
 # Works with: OpenAI, Groq, local whisper.cpp server, etc.
 WHISPER_API_BASE_URL = "https://api.openai.com/v1"
@@ -819,30 +826,138 @@ def play_sound(sound_name, blocking: bool = False):
     _spawn_paplay(sound_path, sound_name, blocking=blocking)
 
 
+def _server_urgency(urgency: str) -> str:
+    """Urgency to send so the notification server honours our timeout.
+
+    COSMIC shows "normal" notifications for its own short, fixed time but
+    honours the timeout of "critical" ones.  Elsewhere (GNOME keeps critical
+    notifications until dismissed) the urgency is sent unchanged.
+    """
+    if urgency == "normal" and "COSMIC" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        return "critical"
+    return urgency
+
+
+_NOTIFY_DBUS = ["--session", "--dest", "org.freedesktop.Notifications",
+                "--object-path", "/org/freedesktop/Notifications"]
+_URGENCY_LEVEL = {"low": 0, "normal": 1, "critical": 2}
+
+
+def _gvariant_str(value: str) -> str:
+    """Quote a Python string as a GVariant text-format string for gdbus."""
+    return "'" + (value.replace("\\", "\\\\").replace("'", "\\'")
+                  .replace("\n", "\\n")) + "'"
+
+
+def _gdbus_notify_cmd(title: str, body: str, urgency: str, timeout_ms: int) -> list[str]:
+    level = _URGENCY_LEVEL.get(_server_urgency(urgency), 1)
+    return ["gdbus", "call", *_NOTIFY_DBUS, "--method", "org.freedesktop.Notifications.Notify",
+            "OkaWhisp", "0", "audio-input-microphone", _gvariant_str(title), _gvariant_str(body),
+            "[]", f"{{'urgency': <byte {level}>}}", str(timeout_ms)]
+
+
 def notify(title, message, urgency="normal"):
-    """Send desktop notification (optional).
+    """Send a desktop notification (optional, fire-and-forget).
 
     Uses notify-send if installed, otherwise talks to the notification
     daemon directly via gdbus (notify-send is missing on some distros,
     e.g. Pop!_OS/COSMIC).
     """
-    timeout_ms = 8000 if urgency == "critical" else 2000
+    timeout_ms = 8000 if urgency == "critical" else NOTIFY_SECONDS * 1000
     if shutil.which('notify-send'):
-        cmd = ['notify-send', '-a', 'OkaWhisp', '-u', urgency, '-t', str(timeout_ms), title, message]
+        cmd = ['notify-send', '-a', 'OkaWhisp', '-u', _server_urgency(urgency), '-t', str(timeout_ms),
+               title, message]
     elif shutil.which('gdbus'):
-        level = {"low": 0, "normal": 1, "critical": 2}.get(urgency, 1)
-        cmd = ['gdbus', 'call', '--session',
-               '--dest', 'org.freedesktop.Notifications',
-               '--object-path', '/org/freedesktop/Notifications',
-               '--method', 'org.freedesktop.Notifications.Notify',
-               'OkaWhisp', '0', 'audio-input-microphone', title, message,
-               '[]', f"{{'urgency': <byte {level}>}}", str(timeout_ms)]
+        cmd = _gdbus_notify_cmd(title, message, urgency, timeout_ms)
     else:
         return
     try:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
+
+
+def copy_to_clipboard(text: str) -> bool:
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        cmd = ["wl-copy"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard"]
+    elif shutil.which("xsel"):
+        cmd = ["xsel", "--clipboard", "--input"]
+    else:
+        return False
+    try:
+        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+        return True
+    except Exception as e:
+        log.warning(f"  Clipboard copy failed: {e}")
+        return False
+
+
+def _active_window_name() -> str | None:
+    """Title of the focused window — X11 only.
+
+    Wayland compositors (COSMIC, GNOME, KDE) do not expose the focused window
+    to other programs; xdotool would only see XWayland windows and could name
+    the wrong one, so nothing is returned there.
+    """
+    if os.environ.get("XDG_SESSION_TYPE") != "x11" or not shutil.which("xdotool"):
+        return None
+    try:
+        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
+                           capture_output=True, text=True, timeout=2)
+        return (r.stdout.strip() or None) if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def notify_transcript(text: str, title: str = "💚 Transcription done", window: str | None = None):
+    """Show the full transcript for TRANSCRIPT_NOTIFY_S seconds.
+
+    Title emoji: COSMIC draws ✅ and 🟢 as grey outlines (font fallback picks
+    Noto Sans Symbols2); 💚 and 🔴 keep their colour.
+
+    The previous transcript notification is closed first so they do not pile
+    up.  (Passing its id as replaces_id does not work on COSMIC: once a
+    notification has left the screen, "replacing" it only updates the
+    notification centre and no popup appears.)
+    """
+    global _last_transcript_notification
+    if TRANSCRIPT_NOTIFY_S <= 0:
+        return
+    if window:
+        title = f"{title} → {window}"
+    if not shutil.which("gdbus"):
+        notify(title, text)
+        return
+    # Blank first line separates the transcript from the title; the body is markup.
+    body = "\n" + text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    try:
+        if _last_transcript_notification:
+            subprocess.run(["gdbus", "call", *_NOTIFY_DBUS,
+                            "--method", "org.freedesktop.Notifications.CloseNotification",
+                            str(_last_transcript_notification)], capture_output=True, timeout=5)
+        r = subprocess.run(_gdbus_notify_cmd(title, body, "normal", TRANSCRIPT_NOTIFY_S * 1000),
+                           capture_output=True, text=True, timeout=5)
+        m = re.search(r"uint32 (\d+)", r.stdout)
+        if m:
+            _last_transcript_notification = int(m.group(1))
+    except Exception as e:
+        log.debug(f"  Transcript notification failed: {e}")
+
+
+def start_tray():
+    """Start the tray icon (recent transcripts, click to copy) if possible."""
+    global _tray
+    if not TRAY_ENABLED:
+        return
+    try:
+        import okawhisp_tray
+    except ImportError as e:
+        log.warning(f"  Tray icon disabled: {e} (re-run the installer)")
+        return
+    _tray = okawhisp_tray.Tray(copy=copy_to_clipboard)
+    _tray.start()
 
 
 def _is_gpu_failure(exc: BaseException) -> bool:
@@ -2055,6 +2170,8 @@ def do_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
     mode_str = "PTT" if ptt_mode else "Toggle"
     log.info("━" * 60)
     log.info(f"▶  Recording sequence starting ({mode_str} mode)")
+    if _tray is not None:
+        _tray.set_recording(True)
     try:
         _run_voice_input(ptt_mode=ptt_mode, skip_start_sound=skip_start_sound)
     finally:
@@ -2071,6 +2188,8 @@ def do_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
             log.info("  🎙️  Watch mode re-enabled by key press")
         _recording_lock.release()
         _schedule_idle_close(seconds=IDLE_CLOSE_SECONDS, reason="post-record-idle")
+        if _tray is not None:
+            _tray.set_recording(False)
         log.info("◀  Recording sequence finished")
         log.info("━" * 60)
 
@@ -2210,6 +2329,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
 
     # ── 7. Transcription ─────────────────────────────────────────
     log.info(f"  [7] Transcribing ({duration:.1f}s Audio, engine={engine_type}, model={MODEL_SIZE})...")
+    used_cpu = False
     t0 = time.time()
     try:
         if engine_type == "api":
@@ -2238,6 +2358,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
                     text, lang = transcribe_on_cpu(audio_np)
                     elapsed_trans = time.time() - t0
                     log.info(f"  [7] 🧮 CPU fallback done in {elapsed_trans:.1f}s")
+                    used_cpu = True
                 except Exception as e2:
                     log.error(f"  [7] ❌ CPU fallback failed: {e2}")
                     notify("❌ Transcription failed",
@@ -2263,12 +2384,18 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         return
 
     log.info(f"  [7] 📝 [{lang}] ({elapsed_trans:.1f}s) {text}")
+    model_label = WHISPER_API_MODEL if engine_type == "api" else MODEL_SIZE
+    if used_cpu:
+        model_label += " (CPU)"
 
     # ── 8. Type text into active window ─────────────────────────
     time.sleep(0.3)
+    window = _active_window_name()
     typed = type_text(text)
+    if _tray is not None:
+        _tray.add_transcript(text)
     if typed:
-        notify("✅ Typed", text[:80])
+        notify_transcript(text, title=f"💚 Transcription done · {model_label}", window=window)
         log.info("  [8] ✅ Text typed into window")
 
         # PTT mode: press Enter to send
@@ -2283,7 +2410,10 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
             except Exception as e:
                 log.warning(f"  [8] ⚠️  PTT Enter failed: {e}")
     else:
-        notify("⚠️ Error", "Typing failed", urgency="critical")
+        if TRANSCRIPT_NOTIFY_S > 0:
+            notify_transcript(text, title="⚠️ Typing failed — copy it from the tray icon")
+        else:
+            notify("⚠️ Error", "Typing failed", urgency="critical")
         log.error("  [8] ❌ typing failed")
 
 
@@ -2662,7 +2792,7 @@ def main():
     global WHISPER_API_BASE_URL, WHISPER_API_KEY, WHISPER_API_MODEL
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
-    global CPU_FALLBACK_MAX_S
+    global CPU_FALLBACK_MAX_S, TRANSCRIPT_NOTIFY_S, TRAY_ENABLED, NOTIFY_SECONDS
 
     _setup_logging()
     if not shutil.which("parec"):
@@ -2692,9 +2822,15 @@ def main():
     if vad.get("min_silence_ms"):         VAD_MIN_SILENCE_MS = int(vad["min_silence_ms"])
     if sounds.get("start"):               CUSTOM_RECORD_START_SOUND = sounds["start"]
     if sounds.get("stop"):                CUSTOM_RECORD_END_SOUND   = sounds["stop"]
+    notif_cfg = cfg.get("notifications", {})
+    if notif_cfg.get("transcript_seconds") is not None:
+        TRANSCRIPT_NOTIFY_S = int(notif_cfg["transcript_seconds"])
+    if notif_cfg.get("seconds") is not None:
+        NOTIFY_SECONDS = int(notif_cfg["seconds"])
+    if cfg.get("tray", {}).get("enabled") is not None:
+        TRAY_ENABLED = bool(cfg["tray"]["enabled"])
     if sounds.get("keep_output_awake") is not None:
         KEEP_OUTPUT_AWAKE = bool(sounds["keep_output_awake"])
-    start_output_keepalive()
     if api_cfg.get("base_url"):           WHISPER_API_BASE_URL = api_cfg["base_url"]
     if api_cfg.get("api_key"):            WHISPER_API_KEY      = api_cfg["api_key"]
     if api_cfg.get("model"):              WHISPER_API_MODEL    = api_cfg["model"]
@@ -2815,6 +2951,8 @@ Config file: ~/.config/okawhisp/config.toml
     # Watch thread is started after full init (model load + warmup + stream open)
     # to avoid a race where it opens the stream before full init completes.
     _start_control_server()
+    start_tray()
+    start_output_keepalive()
 
     # ── Pre-flight checks (before slow model loading) ─────────
     # xdotool is essential for typing — check early, before spending time on model download.

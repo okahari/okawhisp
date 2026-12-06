@@ -31,6 +31,13 @@ min_silence_ms = 2500   # ms of silence after speech before stopping
 #                                 # otherwise sleeping outputs (HDMI, Bluetooth, after
 #                                 # resume) cut off the start of the feedback sounds
 
+[notifications]
+# seconds = 2               # status notifications ("Recording", ...)
+# transcript_seconds = 20   # show each transcript (full text) this long (0 = off)
+
+[tray]
+# enabled = true            # tray icon: recent transcripts, click one to copy it
+
 # ── API Engine (--engine api) ───────────────────────────────────
 # Use any OpenAI-compatible transcription API instead of a local model.
 # No GPU or large downloads required.
