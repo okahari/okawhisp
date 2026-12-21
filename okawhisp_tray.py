@@ -38,6 +38,10 @@ LABEL_CHARS = 60
 
 ITEM_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
+WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+DBUS_NAME = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
 
 
 class _Canvas:
@@ -337,17 +341,37 @@ class Tray:
 
     async def _setup(self):
         bus = await MessageBus(bus_type=BusType.SESSION).connect()
+        self._bus = bus
         self._item = _Item()
         self._menu = _Menu(self._clicked)
         bus.export(ITEM_PATH, self._item)
         bus.export(MENU_PATH, self._menu)
-        name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
-        await bus.request_name(name)
-        introspection = await bus.introspect("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
-        watcher = bus.get_proxy_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", introspection)
-        await watcher.get_interface("org.kde.StatusNotifierWatcher").call_register_status_notifier_item(name)
+        self._name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        await bus.request_name(self._name)
         self._rebuild()
         self.ready.set()
+        # The panel hosting tray icons (StatusNotifierWatcher) may start after
+        # us at login, and it may restart later: register whenever it appears.
+        introspection = await bus.introspect(DBUS_NAME, DBUS_PATH)
+        dbus = bus.get_proxy_object(DBUS_NAME, DBUS_PATH, introspection).get_interface(DBUS_NAME)
+        dbus.on_name_owner_changed(self._owner_changed)
+        if await dbus.call_name_has_owner(WATCHER_NAME):
+            await self._register()
+        else:
+            log.info("  🗂️  Tray icon waits for the panel to start …")
+
+    def _owner_changed(self, name: str, old_owner: str, new_owner: str):
+        if name == WATCHER_NAME and new_owner:
+            asyncio.ensure_future(self._register())
+
+    async def _register(self):
+        try:
+            introspection = await self._bus.introspect(WATCHER_NAME, WATCHER_PATH)
+            watcher = self._bus.get_proxy_object(WATCHER_NAME, WATCHER_PATH, introspection)
+            await watcher.get_interface(WATCHER_NAME).call_register_status_notifier_item(self._name)
+        except Exception as e:
+            log.warning(f"  Tray icon not registered yet: {e} (retrying when the panel restarts)")
+            return
         log.info("  🗂️  Tray icon active (recent transcripts, click to copy)")
 
     def _rebuild(self):
