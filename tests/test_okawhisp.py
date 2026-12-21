@@ -224,6 +224,18 @@ def test_output_keepalive_can_be_disabled(ow, monkeypatch):
     assert started[0]["name"] == "output-keepalive"
 
 
+def test_keepalive_signal_is_inaudible_but_never_silent(ow):
+    import numpy as np
+    sig = np.frombuffer(ow._keepalive_signal(), dtype="<i2")
+    assert len(sig) == ow.KEEPALIVE_RATE                       # exactly 1 s
+    assert np.count_nonzero(sig) > 0.9 * len(sig)              # not digital silence
+    assert abs(int(sig[-1]) + (int(sig[1]) - int(sig[0])) - int(sig[0])) <= 2  # loops without a click
+    peak_dbfs = 20 * np.log10(np.abs(sig).max() / 32767)
+    assert -41 < peak_dbfs < -39
+    spectrum = np.abs(np.fft.rfft(sig))
+    assert spectrum.argmax() == ow.KEEPALIVE_HZ                # all energy at 10 Hz (1 Hz bins)
+
+
 def test_ctl_cache_detects_turbo_and_exact_names(root, tmp_path, monkeypatch):
     import importlib.util
     spec = importlib.util.spec_from_file_location("okawhispctl", root / "okawhispctl.py")

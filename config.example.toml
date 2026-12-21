@@ -27,7 +27,7 @@ min_silence_ms = 2500   # ms of silence after speech before stopping
 [sounds]
 # start = "/path/to/start.wav"  # custom start sound (optional)
 # stop  = "/path/to/stop.wav"   # custom stop sound (optional)
-# keep_output_awake = true       # play inaudible silence so the speaker never sleeps;
+# keep_output_awake = true       # play an inaudible 10 Hz tone so the speaker never sleeps;
 #                                 # otherwise sleeping outputs (HDMI, Bluetooth, after
 #                                 # resume) cut off the start of the feedback sounds
 

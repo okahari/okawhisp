@@ -143,7 +143,7 @@ VAD_CHUNK_SAMPLES  = 512    # silero requires exactly 512 samples at 16kHz (32ms
 _SOUND_DIR = Path.home() / ".local" / "share" / "okawhisp" / "sounds"
 CUSTOM_RECORD_START_SOUND = str(_SOUND_DIR / "start.mp3") if (_SOUND_DIR / "start.mp3").exists() else None
 CUSTOM_RECORD_END_SOUND = str(_SOUND_DIR / "stop.mp3") if (_SOUND_DIR / "stop.mp3").exists() else None
-# Keep the default output device awake with an inaudible silent stream.
+# Keep the default output device awake with an inaudible stream.
 # Sinks that wake from suspend (HDMI monitors, Bluetooth speakers, USB DACs,
 # especially after resume from sleep) drop the first ~0.5–1 s of audio, which
 # swallows the short start sound completely.  [sounds] keep_output_awake = false
@@ -571,27 +571,56 @@ def _pdeathsig_term():
         pass
 
 
+# What the keep-alive stream plays: a 10 Hz sine at -40 dBFS.  Pure digital
+# silence is not enough: monitors, TVs and receivers mute their amplifier
+# after a few minutes of all-zero samples and need ~1 s of real signal to
+# unmute — the first sound after a long pause was lost although the sink was
+# running.  10 Hz is far below human hearing (and what small speakers can
+# reproduce), so the tone is inaudible but the signal is never "silent".
+KEEPALIVE_RATE = 8000
+KEEPALIVE_HZ = 10
+KEEPALIVE_DBFS = -40
+
+
+def _keepalive_signal() -> bytes:
+    """One second of the keep-alive tone (whole periods, so it loops seamlessly), s16le mono."""
+    t = np.arange(KEEPALIVE_RATE) / KEEPALIVE_RATE
+    amp = 32767 * 10 ** (KEEPALIVE_DBFS / 20)
+    return (amp * np.sin(2 * np.pi * KEEPALIVE_HZ * t)).astype("<i2").tobytes()
+
+
 def _output_keepalive_loop():
-    """Play digital silence to the default sink for as long as the daemon runs.
+    """Play an inaudible tone to the default sink for as long as the daemon runs.
 
     The stream has no fixed target, so PipeWire/PulseAudio moves it along when
     the default output changes (e.g. a Bluetooth speaker connects).  If pacat
     exits (audio server restart, resume from sleep) it is restarted.
     """
-    cmd = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=8000", "--channels=1",
+    cmd = ["pacat", "--playback", "--raw", "--format=s16le", f"--rate={KEEPALIVE_RATE}", "--channels=1",
            "--latency-msec=500", "--client-name=OkaWhisp",
-           "--stream-name=OkaWhisp keeps output awake (silence)",
+           "--stream-name=OkaWhisp keeps output awake (inaudible 10 Hz)",
            "--property=media.role=event"]
+    signal_1s = _keepalive_signal()
     failures = 0
     while not should_exit:
         started = time.monotonic()
         try:
-            with open("/dev/zero", "rb") as zero:
-                proc = subprocess.Popen(cmd, stdin=zero, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE, preexec_fn=_pdeathsig_term)
-                if failures == 0:
-                    log.info("  🔈 Output keep-alive running (silent stream keeps the speaker awake)")
-                _, err = proc.communicate()
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, preexec_fn=_pdeathsig_term)
+            if failures == 0:
+                log.info("  🔈 Output keep-alive running (inaudible tone keeps the speaker awake)")
+            try:
+                while not should_exit:
+                    proc.stdin.write(signal_1s)   # blocks: pacat consumes it in real time
+                    proc.stdin.flush()
+            except OSError:   # BrokenPipeError: pacat exited
+                pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            err = proc.stderr.read()
+            proc.wait()
         except FileNotFoundError:
             log.warning("  🔈 pacat not found — output keep-alive disabled (start sounds may be cut off)")
             return
