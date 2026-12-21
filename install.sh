@@ -399,9 +399,8 @@ EOF
         if ! systemctl --user is-active --quiet okawhisp.service 2>/dev/null; then
             break
         fi
-        if journalctl --user -u okawhisp.service \
-                --since "$START_TIME" --no-pager -o cat 2>/dev/null | \
-           grep -qiE "(Starting hotkey|🎹|Hotkey listener|Audio initialized|parec initialized|input stream)"; then
+        if grep -qiE "(Starting hotkey|🎹|Hotkey listener|Audio initialized|parec initialized|input stream)" \
+                < <(journalctl --user -u okawhisp.service --since "$START_TIME" --no-pager -o cat 2>/dev/null); then
             READY=1
             break
         fi
