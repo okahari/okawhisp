@@ -419,4 +419,4 @@ class Tray:
             log.info(f"  📋 Copied transcript from tray: {menu_label(text, 40)}")
             self._call(self._mark_copied, text)
         else:
-            log.warning("  📋 Copying from the tray failed (no wl-copy / xclip / xsel?)")
+            log.warning("  📋 Copying from the tray failed (is wl-clipboard installed?)")

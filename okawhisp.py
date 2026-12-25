@@ -928,40 +928,15 @@ def notify(title, message, urgency="normal"):
 
 
 def copy_to_clipboard(text: str) -> bool:
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        cmd = ["wl-copy"]
-    elif shutil.which("xclip"):
-        cmd = ["xclip", "-selection", "clipboard"]
-    elif shutil.which("xsel"):
-        cmd = ["xsel", "--clipboard", "--input"]
-    else:
-        return False
     try:
-        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+        subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=True, timeout=5)
         return True
     except Exception as e:
         log.warning(f"  Clipboard copy failed: {e}")
         return False
 
 
-def _active_window_name() -> str | None:
-    """Title of the focused window — X11 only.
-
-    Wayland compositors (COSMIC, GNOME, KDE) do not expose the focused window
-    to other programs; xdotool would only see XWayland windows and could name
-    the wrong one, so nothing is returned there.
-    """
-    if os.environ.get("XDG_SESSION_TYPE") != "x11" or not shutil.which("xdotool"):
-        return None
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
-                           capture_output=True, text=True, timeout=2)
-        return (r.stdout.strip() or None) if r.returncode == 0 else None
-    except Exception:
-        return None
-
-
-def notify_transcript(text: str, title: str = "💚 Transcription done", window: str | None = None):
+def notify_transcript(text: str, title: str = "💚 Transcription done"):
     """Show the full transcript for TRANSCRIPT_NOTIFY_S seconds.
 
     Title emoji: COSMIC draws ✅ and 🟢 as grey outlines (font fallback picks
@@ -975,8 +950,6 @@ def notify_transcript(text: str, title: str = "💚 Transcription done", window:
     global _last_transcript_notification
     if TRANSCRIPT_NOTIFY_S <= 0:
         return
-    if window:
-        title = f"{title} → {window}"
     if not shutil.which("gdbus"):
         notify(title, text)
         return
@@ -1044,11 +1017,12 @@ def _gpu_memory_summary() -> str:
 
 
 def _is_wayland() -> bool:
-    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
 
 
 # [wayland] method: "auto" uses kernel devices if the user has access to them
 # (udev rule of the installer), otherwise the desktop's portals.
+EXIT_NO_WAYLAND = 78         # RestartPreventExitStatus in okawhisp.service
 WAYLAND_METHOD = "auto"        # auto | portal | kernel
 PORTAL_SHORTCUT = None         # preferred shortcut for the portal, e.g. "CTRL+ALT+space"
 PORTAL_TOKEN_FILE = Path.home() / ".local" / "share" / "okawhisp" / "portal_token"
@@ -1101,10 +1075,8 @@ _uinput = None
 
 
 def _open_virtual_keyboard():
-    """Virtual keyboard for Wayland (needs write access to /dev/uinput).
+    """Virtual keyboard (needs write access to /dev/uinput), seen by every compositor.
 
-    xdotool's XTEST events never reach native Wayland windows even though
-    xdotool reports success; a uinput device is seen by every compositor.
     Opened once and kept: compositors need a moment to pick up a new device.
     """
     global _uinput
@@ -1138,53 +1110,36 @@ def _press_keys(*names: str):
 
 
 def type_text(text):
-    """Type text into the active window (clipboard+paste under Wayland, xdotool under X11).
+    """Insert text into the active window: clipboard + paste keys.
 
-    Sending single key codes would depend on the keyboard layout. On a Swiss/German QWERTZ
-    layout that swaps y/z and other symbols, and it has no mapping at all for
-    umlauts/ß, silently stopping mid-string the moment it hits one. Clipboard
-    paste sidesteps per-character mapping entirely: wl-copy transfers raw
-    UTF-8. Uses Ctrl+Shift+V, not Ctrl+V: shells bind plain Ctrl+V to
-    readline's quoted-insert, so terminal emulators (gnome-terminal, konsole,
-    kitty, alacritty, ...) deliberately use Ctrl+Shift+V for paste instead —
-    and it's unaffected by the y/z swap either way.
+    Sending single key codes would depend on the keyboard layout (y/z on QWERTZ)
+    and has no mapping for umlauts/ß. Pasting transfers raw UTF-8. Uses
+    Ctrl+Shift+V, not Ctrl+V: shells bind plain Ctrl+V to readline's
+    quoted-insert, so terminal emulators use Ctrl+Shift+V for paste.
     """
-    if _is_wayland():
-        old_clip = None
-        try:
-            old_clip = subprocess.run(
-                ['wl-paste', '--no-newline'], capture_output=True, timeout=2
-            ).stdout
-        except Exception:
-            pass
-        try:
-            subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
-            time.sleep(0.05)
-            _press_keys("KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V")
-            time.sleep(0.15)
-            return True
-        except (subprocess.SubprocessError, OSError, ImportError) as e:
-            log.warning(f"  Wayland paste failed: {e}")
-            return False
-        finally:
-            if old_clip is not None:
-                def _restore_clipboard():
-                    time.sleep(1.0)
-                    try:
-                        subprocess.run(['wl-copy'], input=old_clip, check=True, timeout=5)
-                    except Exception:
-                        pass
-                threading.Thread(target=_restore_clipboard, daemon=True).start()
+    old_clip = None
     try:
-        subprocess.run(
-            ['xdotool', 'type', '--delay', '10', '--clearmodifiers', text],
-            check=True,
-            timeout=30
-        )
+        old_clip = subprocess.run(['wl-paste', '--no-newline'], capture_output=True, timeout=2).stdout
+    except Exception:
+        pass
+    try:
+        subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
+        time.sleep(0.05)
+        _press_keys("KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V")
+        time.sleep(0.15)
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        print(f"  xdotool Error: {e}")
+    except (subprocess.SubprocessError, OSError, ImportError) as e:
+        log.warning(f"  Paste failed: {e}")
         return False
+    finally:
+        if old_clip is not None:
+            def _restore_clipboard():
+                time.sleep(1.0)
+                try:
+                    subprocess.run(['wl-copy'], input=old_clip, check=True, timeout=5)
+                except Exception:
+                    pass
+            threading.Thread(target=_restore_clipboard, daemon=True).start()
 
 
 def get_rms(data):
@@ -2530,22 +2485,18 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
 
     # ── 8. Type text into active window ─────────────────────────
     time.sleep(0.3)
-    window = _active_window_name()
     typed = type_text(text)
     if _tray is not None:
         _tray.add_transcript(text)
     if typed:
-        notify_transcript(text, title=f"💚 Transcription done · {model_label}", window=window)
+        notify_transcript(text, title=f"💚 Transcription done · {model_label}")
         log.info("  [8] ✅ Text typed into window")
 
         # PTT mode: press Enter to send
         if ptt_mode:
             time.sleep(0.1)
             try:
-                if _is_wayland():
-                    _press_keys("KEY_ENTER")
-                else:
-                    subprocess.run(['xdotool', 'key', 'Return'], check=True, timeout=2)
+                _press_keys("KEY_ENTER")
                 log.info("  [8] ⏎  PTT mode: Enter pressed (message sent)")
             except Exception as e:
                 log.warning(f"  [8] ⚠️  PTT Enter failed: {e}")
@@ -2663,145 +2614,16 @@ def listen_portal_hotkey(hotkey):
     return True
 
 
-def listen_keyboard_hotkey(hotkey):
-    """Listen for global hotkey via pynput"""
-    try:
-        from pynput import keyboard
-
-        alt_gr_key = getattr(keyboard.Key, 'alt_gr', None) or getattr(keyboard.Key, 'alt_r', None)
-        if alt_gr_key is None:
-            try:
-                alt_gr_key = keyboard.KeyCode.from_vk(65027)
-            except Exception:
-                alt_gr_key = None
-
-        key_map = {
-            'F1': keyboard.Key.f1, 'F2': keyboard.Key.f2,
-            'F3': keyboard.Key.f3, 'F4': keyboard.Key.f4,
-            'F5': keyboard.Key.f5, 'F6': keyboard.Key.f6,
-            'F7': keyboard.Key.f7, 'F8': keyboard.Key.f8,
-            'F9': keyboard.Key.f9, 'F10': keyboard.Key.f10,
-            'F11': keyboard.Key.f11, 'F12': keyboard.Key.f12,
-        }
-        pause_key = getattr(keyboard.Key, 'pause', None)
-        if pause_key is not None:
-            key_map.update({'PAUSE': pause_key, 'BREAK': pause_key})
-        ctrl_r_key = getattr(keyboard.Key, 'ctrl_r', None)
-        if ctrl_r_key is not None:
-            key_map.update({'RIGHT_CTRL': ctrl_r_key, 'CTRL_R': ctrl_r_key, 'RCTRL': ctrl_r_key})
-        scroll_lock_key = getattr(keyboard.Key, 'scroll_lock', None)
-        if scroll_lock_key is not None:
-            key_map['SCROLL_LOCK'] = scroll_lock_key
-
-        # AltGr aliases (layout-dependent naming)
-        if alt_gr_key is not None:
-            key_map.update({
-                'ALT_GR': alt_gr_key,
-                'ALTGR': alt_gr_key,
-                'RIGHT_ALT': alt_gr_key,
-                'RALT': alt_gr_key,
-            })
-
-        hotkey_norm = hotkey.upper().replace('-', '_').replace(' ', '_')
-        target_key = key_map.get(hotkey_norm)
-
-        def _extract_vk(key_obj):
-            if key_obj is None:
-                return None
-            vk = getattr(key_obj, 'vk', None)
-            if vk is not None:
-                return vk
-            value = getattr(key_obj, 'value', None)
-            if value is not None:
-                vk = getattr(value, 'vk', None)
-                if vk is not None:
-                    return vk
-            scan_code = getattr(key_obj, 'scan_code', None)
-            if scan_code is not None:
-                return scan_code
-            return None
-
-        # AltGr special handling: on Linux/X11 systems AltGr can be various keysyms
-        # See: /usr/include/X11/keysymdef.h
-        altgr_vk_codes = {
-            65027,  # 0xFE03 = XK_ISO_Level3_Shift (AltGr on European ISO keyboards: DE, CH, FR, etc.)
-            65406,  # 0xFF7E = XK_Alt_R (Right Alt on US keyboards)
-            65312,  # 0xFF20 = XK_Multi_key (Compose, sometimes used)
-            65511,  # 0xFFE7 = XK_Meta_L (rare)
-            65512,  # 0xFFE8 = XK_Meta_R (rare)
-            65513,  # 0xFFE9 = XK_Alt_L
-            65514,  # 0xFFEA = XK_Alt_R (alternative)
-        }
-        altgr_key_vk = _extract_vk(alt_gr_key)
-        if altgr_key_vk:
-            altgr_vk_codes.add(altgr_key_vk)
-        is_altgr_hotkey = hotkey_norm in ('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT')
-
-        if not target_key and not is_altgr_hotkey:
-            print(f"  ❌ Unknown hotkey: {hotkey}")
-            print(f"     Available: {', '.join(sorted(set(key_map.keys())))}")
-            sys.exit(1)
-
-        state = HotkeyState()
-
-        def is_hotkey(key):
-            """Check if key matches configured hotkey"""
-            if target_key and key == target_key:
-                return True
-            if is_altgr_hotkey:
-                key_vk = _extract_vk(key)
-                if key_vk in altgr_vk_codes:
-                    return True
-            return False
-
-        def on_press(key):
-            if is_hotkey(key):
-                log.debug(f"🔑 Hotkey PRESS detected: {key}")
-                state.press()
-            else:
-                state.cancel()
-
-        def on_release(key):
-            if is_hotkey(key):
-                log.debug(f"🔑 Hotkey RELEASE detected: {key}")
-                state.release()
-
-        print(f"  🎹 Hotkey: {hotkey}")
-        print("  📍 Method: pynput (global keyboard listener)")
-        print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
-
-        # Retry loop: restart listener if X11 connection breaks
-        # (e.g. screen lock, display manager restart, Xlib broken pipe)
-        while not should_exit:
-            try:
-                with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-                    listener.join()
-                if should_exit:
-                    break
-                log.warning("  ⚠ Hotkey listener exited unexpectedly — restarting in 3s...")
-                time.sleep(3)
-            except Exception as e:
-                if should_exit:
-                    break
-                log.warning(f"  ⚠ Hotkey listener error: {e} — restarting in 3s...")
-                time.sleep(3)
-
-    except ImportError:
-        return False
-
-    return True
+RESCAN_S = 2.0   # how often to look for newly connected keyboards
 
 
 def listen_evdev_hotkey(hotkey):
-    """Listen for global hotkey via evdev (raw /dev/input).
+    """Global hotkey from the keyboards' kernel devices (/dev/input/event*).
 
-    pynput's Linux backend only sees key events the X server receives, which
-    under a native Wayland session (gnome-wayland etc.) only happens while an
-    XWayland client has focus. Reading /dev/input directly bypasses the
-    compositor/X server entirely, so the hotkey works regardless of window focus.
-    Requires read access to /dev/input/event* — granted via a uaccess udev
-    tag (see install.sh), not group membership: group changes only apply
-    after a fresh login, uaccess applies immediately.
+    Works on every compositor and allows single-key hotkeys. Needs read access,
+    granted by the installer's uaccess udev rule. Keyboards may be connected and
+    removed at any time (USB, docks, Bluetooth).
+    Returns False if no keyboard is accessible at the start.
     """
     try:
         import evdev
@@ -2809,101 +2631,78 @@ def listen_evdev_hotkey(hotkey):
     except ImportError:
         return False
 
-    hotkey_norm = hotkey.upper().replace('-', '_').replace(' ', '_')
-    is_altgr_hotkey = hotkey_norm in ('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT')
-
-    key_code_map = {
-        'F1': ecodes.KEY_F1, 'F2': ecodes.KEY_F2, 'F3': ecodes.KEY_F3, 'F4': ecodes.KEY_F4,
-        'F5': ecodes.KEY_F5, 'F6': ecodes.KEY_F6, 'F7': ecodes.KEY_F7, 'F8': ecodes.KEY_F8,
-        'F9': ecodes.KEY_F9, 'F10': ecodes.KEY_F10, 'F11': ecodes.KEY_F11, 'F12': ecodes.KEY_F12,
-        'PAUSE': ecodes.KEY_PAUSE, 'BREAK': ecodes.KEY_PAUSE,
+    key_codes = {
+        **{f'F{i}': getattr(ecodes, f'KEY_F{i}') for i in range(1, 13)},
+        **dict.fromkeys(('PAUSE', 'BREAK'), ecodes.KEY_PAUSE),
         'SCROLL_LOCK': ecodes.KEY_SCROLLLOCK,
-        'RIGHT_CTRL': ecodes.KEY_RIGHTCTRL, 'CTRL_R': ecodes.KEY_RIGHTCTRL, 'RCTRL': ecodes.KEY_RIGHTCTRL,
+        **dict.fromkeys(('RIGHT_CTRL', 'CTRL_R', 'RCTRL'), ecodes.KEY_RIGHTCTRL),
+        **dict.fromkeys(('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT'), ecodes.KEY_RIGHTALT),
     }
-    target_code = key_code_map.get(hotkey_norm)
-    if target_code is None and not is_altgr_hotkey:
-        log.warning(f"  ⚠ evdev: unknown hotkey '{hotkey}' — falling back")
+    target_code = key_codes.get(hotkey.upper().replace('-', '_').replace(' ', '_'))
+    if target_code is None:
+        log.error(f"  ❌ Unknown hotkey '{hotkey}'. Available: {', '.join(sorted(key_codes))}")
         return False
 
-    def is_hotkey_code(code):
-        return code == ecodes.KEY_RIGHTALT if is_altgr_hotkey else code == target_code
-
-    try:
-        devices = [evdev.InputDevice(p) for p in evdev.list_devices()]
-    except Exception as e:
-        log.warning(f"  ⚠ evdev: cannot list input devices: {e}")
-        return False
-
-    keyboards = [
-        d for d in devices
-        if d.name != UINPUT_NAME and ecodes.KEY_A in d.capabilities().get(ecodes.EV_KEY, [])
-    ]
-    for d in devices:
-        if d not in keyboards:
-            d.close()
-
-    if not keyboards:
-        log.warning("  ⚠ evdev: no readable keyboard devices found (missing udev uaccess rule? see install.sh) — falling back")
-        return False
-
-    print(f"  🎹 Hotkey: {hotkey}")
-    print("  📍 Method: evdev (raw /dev/input, Wayland-safe)")
-    print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
-    log.info(f"  📍 evdev: monitoring {len(keyboards)} keyboard device(s)")
-
-    state = HotkeyState()
     sel = selectors.DefaultSelector()
-    for dev in keyboards:
-        sel.register(dev, selectors.EVENT_READ)
+    keyboards = {}    # path → device
+    ignored = set()   # paths of mice, power buttons, our own virtual keyboard, ...
+    state = HotkeyState()
 
-    try:
-        while not should_exit:
+    def rescan():
+        paths = set(evdev.list_devices())
+        ignored.intersection_update(paths)
+        for path in paths - ignored - keyboards.keys():
             try:
-                for sel_key, _ in sel.select(timeout=1.0):
-                    dev = sel_key.fileobj
-                    try:
-                        for event in dev.read():
-                            if event.type != ecodes.EV_KEY:
-                                continue
-                            if is_hotkey_code(event.code):
-                                if event.value == 1:
-                                    state.press()
-                                elif event.value == 0:
-                                    state.release()
-                            elif event.value == 1:
-                                state.cancel()
-                    except BlockingIOError:
-                        continue
-            except Exception as e:
-                if should_exit:
-                    break
-                log.warning(f"  ⚠ evdev listener error: {e} — restarting in 3s...")
-                time.sleep(3)
-    finally:
-        for dev in keyboards:
-            try:
-                sel.unregister(dev)
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue   # just removed, or access not granted yet
+            if dev.name != UINPUT_NAME and ecodes.KEY_A in dev.capabilities().get(ecodes.EV_KEY, []):
+                keyboards[path] = dev
+                sel.register(dev, selectors.EVENT_READ, path)
+                log.info(f"  ⌨️  Keyboard: {dev.name}")
+            else:
+                ignored.add(path)
                 dev.close()
-            except Exception:
-                pass
 
-    return True
+    def remove(path):
+        dev = keyboards.pop(path)
+        log.info(f"  ⌨️  Keyboard removed: {dev.name}")
+        sel.unregister(dev)
+        dev.close()
+        state.release()   # the key cannot be released any more
 
+    def handle(event):
+        if event.type != ecodes.EV_KEY:
+            return
+        if event.code != target_code:
+            if event.value == 1:
+                state.cancel()
+        elif event.value == 1:
+            state.press()
+        elif event.value == 0:
+            state.release()
 
-def listen_xbindkeys_hotkey(hotkey):
-    """Fallback: Enter-based input"""
-    print("  ⚠️  pynput not installed.")
-    print("  Install: pip install pynput")
-    print()
+    rescan()
+    if not keyboards:
+        log.info("  No readable keyboard in /dev/input")
+        return False
 
+    print(f"  🎹 Hotkey: {hotkey} (tap = toggle, hold = push-to-talk)")
+    print("  📍 Method: kernel devices (/dev/input)")
+    next_scan = time.monotonic() + RESCAN_S
     while not should_exit:
-        try:
-            input("  ⏎  Press ENTER to record (Ctrl+C to exit)... ")
-            thread = threading.Thread(target=do_voice_input, daemon=True)
-            thread.start()
-            thread.join()
-        except (EOFError, KeyboardInterrupt):
-            break
+        for key, _ in sel.select(timeout=RESCAN_S):
+            try:
+                for event in key.fileobj.read():
+                    handle(event)
+            except BlockingIOError:
+                continue
+            except OSError:   # unplugged
+                remove(key.data)
+        if time.monotonic() >= next_scan:
+            rescan()
+            next_scan = time.monotonic() + RESCAN_S
+    return True
 
 
 def main():
@@ -3071,6 +2870,12 @@ Config file: ~/.config/okawhisp/config.toml
     log.info(f"  ⚙️  idle_auto_close_seconds={IDLE_CLOSE_SECONDS} | triggers={len(ACTION_TRIGGERS)}")
     log.info(f"  ⚙️  watch: {'on' if WATCH_ACTIVE else 'off'} | VAD-based | max_seg={WATCH_MAX_SEGMENT_MS}ms silence={WATCH_SILENCE_MS}ms min_seg={WATCH_MIN_SEGMENT_MS}ms")
 
+    if not _is_wayland():
+        log.error("  ❌ OkaWhisp needs a Wayland session (X11 was supported up to version 1.1)")
+        notify("❌ OkaWhisp needs Wayland", "Log out and choose a Wayland session. "
+               "X11 was supported up to version 1.1.", "critical")
+        sys.exit(EXIT_NO_WAYLAND)
+
     # Signal Handler
     def signal_handler(sig, frame):
         global should_exit
@@ -3089,26 +2894,15 @@ Config file: ~/.config/okawhisp/config.toml
     start_output_keepalive()
 
     # ── Pre-flight checks (before slow model loading) ─────────
-    if _is_wayland():
-        problems = [f"{t} not found (install wl-clipboard)" for t in ("wl-copy", "wl-paste") if not shutil.which(t)]
-        typing_problem = _setup_wayland_typing()
-        if typing_problem:
-            problems.append(f"{typing_problem} — run the installer again")
-        for problem in problems:
-            print(f"  ⚠️  Wayland typing will not work: {problem}")
-            log.warning(f"  Wayland typing will not work: {problem}")
-        if not problems:
-            how = "desktop portal" if _typing_via_portal else "virtual keyboard"
-            print(f"  ✅ Wayland — typing via clipboard + {how}")
-    else:
-        # X11: xdotool is essential for typing — check early, before a model download.
-        try:
-            subprocess.run(['xdotool', '--version'], capture_output=True, check=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            print("  ❌ xdotool not found! Install via: sudo apt install xdotool")
-            sys.exit(1)
-        print("  ✅ X11 — typing via xdotool")
-        log.warning("  X11 support is deprecated and will be removed in OkaWhisp 2.0 — please use a Wayland session")
+    problems = [f"{t} not found (install wl-clipboard)" for t in ("wl-copy", "wl-paste") if not shutil.which(t)]
+    typing_problem = _setup_wayland_typing()
+    if typing_problem:
+        problems.append(f"{typing_problem} — run the installer again")
+    for problem in problems:
+        print(f"  ⚠️  Typing will not work: {problem}")
+        log.warning(f"  Typing will not work: {problem}")
+    if not problems:
+        print(f"  ✅ Typing via clipboard + {'desktop portal' if _typing_via_portal else 'virtual keyboard'}")
     print()
 
     # GPU check
@@ -3257,26 +3051,17 @@ Config file: ~/.config/okawhisp/config.toml
     # This ensures the watch loop gets a clean parec process.
     _start_watch_thread()
 
-    # Wayland: kernel devices if accessible, else the desktop portal.
-    # X11 (deprecated): pynput, then evdev, then Enter-key input.
-    is_linux = sys.platform.startswith("linux")
-    started = False
-    if _is_wayland():
-        if WAYLAND_METHOD != "portal":
-            started = listen_evdev_hotkey(args.key)
-        if not started and WAYLAND_METHOD != "kernel":
-            started = listen_portal_hotkey(args.key)
-        if not started:
-            # Typical after switching from X11 to Wayland: the installer has to run once more.
-            log.warning("  ⚠ No way to detect the hotkey on this Wayland desktop — run the installer again")
-            notify("❌ Hotkey does not work yet", "OkaWhisp needs keyboard access on Wayland. "
-                   "Please run the installer again in this session.", "critical")
+    # Kernel devices if accessible, else the desktop portal.
+    started = WAYLAND_METHOD != "portal" and listen_evdev_hotkey(args.key)
+    if not started and WAYLAND_METHOD != "kernel":
+        started = listen_portal_hotkey(args.key)
     if not started:
-        started = listen_keyboard_hotkey(args.key)
-    if not started and is_linux:
-        started = listen_evdev_hotkey(args.key)
-    if not started:
-        listen_xbindkeys_hotkey(args.key)
+        # E.g. the first start on Wayland after an installation on X11.
+        log.error("  ❌ No way to detect the hotkey — run the installer again")
+        notify("❌ Hotkey does not work yet", "OkaWhisp has no keyboard access. "
+               "Please run the installer again in this session.", "critical")
+        while not should_exit:   # keep tray and CLI running
+            time.sleep(1)
 
     # Cleanup on exit
     _cancel_idle_close_timer()

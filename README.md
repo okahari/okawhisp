@@ -12,7 +12,7 @@ Speech recognition runs **entirely on your machine** with [Whisper](https://gith
 ## Features
 
 - **Global hotkey** (right Ctrl by default; Pause, F1–F12, Scroll Lock, AltGr configurable) — works in any window
-- **Wayland first** — via the standard desktop portals or kernel input devices; X11 still works but is deprecated and will be removed in 2.0
+- **Made for Wayland** — via the standard desktop portals or kernel input devices
 - **Push-to-talk or toggle** — hold the key while speaking, or tap to start and stop
 - **Automatic stop** when you stop talking (voice activity detection with [silero-vad](https://github.com/snakers4/silero-vad))
 - **GPU-accelerated** (CUDA) — and if the GPU runs out of memory (e.g. while gaming), short recordings are transcribed on the CPU instead
@@ -23,7 +23,7 @@ Speech recognition runs **entirely on your machine** with [Whisper](https://gith
 
 ## Requirements
 
-- Linux with **systemd** and **PipeWire or PulseAudio**
+- Linux with a **Wayland** session, **systemd** and **PipeWire or PulseAudio** (X11: use version 1.1)
 - Python **3.10+**
 - Developed on Ubuntu / Pop!_OS 24.04. System packages and Python dependencies are tested automatically on Ubuntu, Debian, Fedora, Arch and openSUSE.
 - Optional: NVIDIA GPU with CUDA for fast, high-quality transcription. Without a GPU a small model runs on the CPU.
@@ -46,8 +46,8 @@ bash install.sh
 
 The installer:
 
-1. installs missing system packages (`xdotool`, `pulseaudio-utils`, `python3-venv`, `python3-dev`, `gcc`; optionally `wl-clipboard`, `xclip`) — asks for `sudo`
-2. on Wayland: uses the desktop portals if available, otherwise adds a udev rule for keyboard access (see [Privacy & permissions](#privacy--permissions)) — asks for `sudo`
+1. installs missing system packages (`pulseaudio-utils`, `wl-clipboard`, `python3-venv`, `python3-dev`, `gcc`) — asks for `sudo`
+2. uses the desktop portals if available, otherwise adds a udev rule for keyboard access (see [Privacy & permissions](#privacy--permissions)) — asks for `sudo`
 3. creates a **private virtual environment** in `~/.local/share/okawhisp/venv` and installs the Python dependencies there (your system Python stays untouched)
 4. creates a config that fits your hardware and system language, and downloads that Whisper model once
 5. installs and starts the `okawhisp` systemd user service
@@ -126,7 +126,7 @@ For a new config the installer picks `large-v3` (8 GB GPU memory), `medium` (4 G
 
 ```
 hotkey ──▶ parec (PipeWire/PulseAudio, 16 kHz mono) ──▶ silero-vad stops on silence
-       ──▶ faster-whisper (GPU, CPU fallback) ──▶ text typed via xdotool (X11) or clipboard + virtual keyboard (Wayland)
+       ──▶ faster-whisper (GPU, CPU fallback) ──▶ text pasted into the active window
 ```
 
 The model stays loaded in the background service, so transcription starts immediately.
@@ -137,9 +137,9 @@ OkaWhisp is designed to keep your voice on your machine. Because it listens to t
 
 - **Fully offline after installation.** Audio is transcribed locally. The model is loaded from the local cache; the network is only used once to download it (and by the installer). Nothing is uploaded — unless you explicitly configure the optional `api` engine to use a remote transcription service.
 - **Microphone:** in normal use the microphone is read only while you are dictating. If you enable **watch mode**, the microphone stays open and speech is transcribed continuously so that voice commands can be detected. Transcripts are written to the local log file.
-- **Keyboard access (Wayland), desktop portals:** the desktop detects the shortcut and presses the paste keys for OkaWhisp after you allowed it. OkaWhisp never sees other keys. Used for new installations where the desktop has the `GlobalShortcuts` and `RemoteDesktop` portals. To switch an existing installation: set `method = "portal"` in `[wayland]`, delete the udev rule below and restart the service.
-- **Keyboard access (Wayland), kernel devices:** to see the hotkey under Wayland, OkaWhisp reads keyboard events from `/dev/input`. On Wayland the installer grants the logged-in user access to keyboard devices and to `/dev/uinput` (for typing) via the udev rule `/etc/udev/rules.d/70-okawhisp-input.rules` (`TAG+="uaccess"`). It is not needed and not installed on X11. OkaWhisp only reacts to the configured hotkey and does not record other keys — but be aware that this rule allows any program running as your user to read and simulate keyboard input. The uninstaller removes it.
-- **Typing:** text is inserted with `xdotool` (X11) or via the clipboard and a virtual keyboard (Wayland). On Wayland the clipboard is used briefly for pasting and then restored.
+- **Keyboard access, desktop portals:** the desktop detects the shortcut and presses the paste keys for OkaWhisp after you allowed it. OkaWhisp never sees other keys. Used for new installations where the desktop has the `GlobalShortcuts` and `RemoteDesktop` portals. To switch an existing installation: set `method = "portal"` in `[wayland]`, delete the udev rule below and restart the service.
+- **Keyboard access, kernel devices:** to see the hotkey, OkaWhisp reads keyboard events from `/dev/input`. The installer grants the logged-in user access to keyboard devices and to `/dev/uinput` (for typing) via the udev rule `/etc/udev/rules.d/70-okawhisp-input.rules` (`TAG+="uaccess"`). OkaWhisp only reacts to the configured hotkey and does not record other keys — but be aware that this rule allows any program running as your user to read and simulate keyboard input. The uninstaller removes it.
+- **Typing:** text is inserted via the clipboard and simulated paste keys (Ctrl+Shift+V). The clipboard is used briefly for pasting and then restored.
 - **Logs:** `~/.local/share/okawhisp/okawhisp.log` (rotating, max. 4 × 2 MB) contains timing information and the transcribed text. Delete it at any time.
 
 ## Troubleshooting
@@ -148,10 +148,9 @@ OkaWhisp is designed to keep your voice on your machine. Because it listens to t
 |---------|-------|
 | No audio input | `pactl list sources short` — is the mic listed and not muted? |
 | No start/stop sound | `grep "Sound\[" ~/.local/share/okawhisp/okawhisp.log \| tail` — shows output device, mute state and volume for every sound |
-| Text not typed (X11) | `xdotool getactivewindow` — confirms xdotool can see the window |
-| Text not typed (Wayland) | `journalctl --user -u okawhisp \| grep Wayland` — needs wl-clipboard and write access to `/dev/uinput`; re-run the installer in the Wayland session |
+| Text not typed | `journalctl --user -u okawhisp \| grep -i typing` — needs wl-clipboard and write access to `/dev/uinput`; re-run the installer |
 | Portal dialog was denied or closed | `systemctl --user restart okawhisp` asks again |
-| Hotkey not detected (Wayland) | `ls /etc/udev/rules.d/70-okawhisp-input.rules` — if missing, re-run the installer |
+| Hotkey not detected | `ls /etc/udev/rules.d/70-okawhisp-input.rules` — if missing, re-run the installer |
 | "CUDA out of memory" | Another program (often a game) uses the GPU. Short recordings fall back to the CPU automatically. |
 | Installer says the NVIDIA driver is not working | `nvidia-smi` must work. With Secure Boot (`mokutil --sb-state`) unsigned driver modules are blocked: enroll the key, or use your distribution's signed driver. Then run the installer again. |
 | Transcription is slow on the GPU | set `compute_type = "int8_float16"` in `[recording]` |

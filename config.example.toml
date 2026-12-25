@@ -93,9 +93,3 @@ name = "type_here"
 match = ["type here", "write here", "schreib hier", "schreibe hier"]
 command = "/bin/bash"
 args = ["-lc", "okawhispctl type \"$OKAWHISP_TEXT\""]
-
-[[actions.triggers]]
-name = "type_to_telegram"
-match = ["type to telegram", "send to telegram", "schreib in telegram"]
-command = "/bin/bash"
-args = ["-lc", "WID=$(xdotool search --class TelegramDesktop | head -n1); xdotool windowactivate --sync \"$WID\" && xdotool type --delay 5 --clearmodifiers \"$OKAWHISP_TEXT\""]

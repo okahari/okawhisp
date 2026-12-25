@@ -96,8 +96,11 @@ if [ "$ACTION" = "uninstall" ]; then
 fi
 
 # ── 1. System dependencies ───────────────────────────────────────────────────
+if [ "$ACTION" = "install" ] && [ "${XDG_SESSION_TYPE:-}" = "x11" ]; then
+    err "This is an X11 session. OkaWhisp needs Wayland (X11 was supported up to version 1.1).
+  Log out, choose a Wayland session on the login screen and run the installer again."
+fi
 info "Checking system dependencies..."
-SESSION_TYPE="${XDG_SESSION_TYPE:-}"
 
 # A usable Python: the distribution's own one first. A conda/pyenv python3 that
 # happens to come first in PATH would tie the venv to that installation.
@@ -117,10 +120,9 @@ find_python() {
 # Prints everything that is still missing, one per line.
 missing_deps() {
     local cmd
-    for cmd in curl pactl parec paplay; do
+    for cmd in curl pactl parec paplay wl-copy; do
         command -v "$cmd" &>/dev/null || echo "$cmd"
     done
-    [ "$SESSION_TYPE" = "wayland" ] || command -v xdotool &>/dev/null || echo "xdotool"  # X11 only
     if ! find_python; then
         echo "python3 (3.10+)"
         return
@@ -134,20 +136,13 @@ sys.exit(not os.path.exists(os.path.join(sysconfig.get_path("include"), "Python.
             || echo "Python headers (python3-dev)"
     fi
 }
-missing_optional() {
-    command -v wl-copy &>/dev/null || echo "wl-clipboard"   # typing + tray copy on Wayland
-    [ "$SESSION_TYPE" = "wayland" ] || command -v xclip &>/dev/null || command -v xsel &>/dev/null || echo "xclip"  # tray copy on X11
-}
-
-# pkg_install <required|optional> <package...>
 pkg_install() {
-    local kind="$1"; shift
     case "$PKG" in
         apt)    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
         dnf)    "${SUDO[@]}" dnf install -y "$@" ;;
         pacman) "${SUDO[@]}" pacman -S --needed --noconfirm "$@" ;;
         zypper) "${SUDO[@]}" zypper --non-interactive install "$@" ;;
-    esac || { [ "$kind" = "required" ] && warn "Package installation reported an error (see above)."; return 0; }
+    esac || warn "Package installation reported an error (see above)."
 }
 
 PKG=""
@@ -155,29 +150,22 @@ for c in apt-get dnf pacman zypper; do
     command -v "$c" &>/dev/null && { PKG="${c%-get}"; break; }
 done
 case "$PKG" in
-    apt)    REQUIRED=(pulseaudio-utils python3 python3-venv python3-dev gcc) ;;
-    dnf)    REQUIRED=(pulseaudio-utils python3 python3-devel gcc) ;;
-    pacman) REQUIRED=(libpulse python gcc) ;;
-    zypper) REQUIRED=(pulseaudio-utils python3 python3-devel gcc) ;;
+    apt)    REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-venv python3-dev gcc) ;;
+    dnf)    REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-devel gcc) ;;
+    pacman) REQUIRED=(libpulse wl-clipboard python gcc) ;;
+    zypper) REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-devel gcc) ;;
     *)      REQUIRED=() ;;
 esac
 
-[ "$SESSION_TYPE" = "wayland" ] || REQUIRED+=(xdotool)
-
 MISSING="$(missing_deps)"
-OPTIONAL="$(missing_optional)"
-if [ -n "$MISSING$OPTIONAL" ]; then
-    info "Missing: $(echo "$MISSING" "$OPTIONAL" | xargs)"
+if [ -n "$MISSING" ]; then
+    info "Missing: $(echo "$MISSING" | xargs)"
     if [ -n "$PKG" ]; then
         if [ "$PKG" = "apt" ]; then
             "${SUDO[@]}" apt-get update -qq || warn "apt-get update failed — trying with the existing package lists."
         fi
-        if [ -n "$MISSING" ]; then
-            command -v curl &>/dev/null || REQUIRED+=(curl)
-            pkg_install required "${REQUIRED[@]}"
-        fi
-        # One by one: a package that a distribution does not have must not block the others.
-        for p in $OPTIONAL; do pkg_install optional "$p"; done
+        command -v curl &>/dev/null || REQUIRED+=(curl)
+        pkg_install "${REQUIRED[@]}"
     fi
     MISSING="$(missing_deps)"
     if [ -n "$MISSING" ]; then
@@ -185,8 +173,6 @@ if [ -n "$MISSING$OPTIONAL" ]; then
         [ "$PKG" = "pacman" ] && warn "If packages were not found, update first: sudo pacman -Syu"
         err "Still missing (see list above). Install it with your package manager and run the installer again."
     fi
-    OPTIONAL="$(missing_optional)"
-    [ -z "$OPTIONAL" ] || warn "Optional tools not installed: $(echo "$OPTIONAL" | xargs) (clipboard functions)"
 fi
 find_python
 ok "System dependencies OK ($("$PYTHON" --version), $PYTHON)"
@@ -198,15 +184,12 @@ ok "System dependencies OK ($("$PYTHON" --version), $PYTHON)"
 #  - Kernel devices: /dev/input and /dev/uinput, opened to the logged-in user by
 #    a udev rule (uaccess: applies at once, without a new login). Works on every
 #    desktop and allows single-key hotkeys, but for all programs of the user.
-# X11 needs none of this.
 has_portal() {
     busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
         "org.freedesktop.portal.$1" version &>/dev/null
 }
 USE_PORTALS=0
-if [ "$ACTION" = "install" ] && [ "$SESSION_TYPE" = "x11" ]; then
-    warn "X11 support is deprecated and will be removed in OkaWhisp 2.0."
-elif [ "$ACTION" = "install" ] && [ "$KERNEL_INPUT" -eq 0 ] && [ ! -f "$UDEV_RULE" ] \
+if [ "$ACTION" = "install" ] && [ "$KERNEL_INPUT" -eq 0 ] && [ ! -f "$UDEV_RULE" ] \
     && has_portal GlobalShortcuts && has_portal RemoteDesktop; then
     USE_PORTALS=1
     ok "Using the desktop portals for shortcut and typing (no system rule needed)"
@@ -232,7 +215,7 @@ if [ "$ACTION" = "deps" ]; then
     TEST_VENV="$(mktemp -d)"
     trap 'rm -rf "$TEST_VENV"' EXIT
     "$PYTHON" -m venv "$TEST_VENV/venv"
-    "$TEST_VENV/venv/bin/python" -m pip install --quiet evdev pynput numpy dbus-fast
+    "$TEST_VENV/venv/bin/python" -m pip install --quiet evdev numpy dbus-fast
     "$TEST_VENV/venv/bin/python" -c 'import evdev, numpy, dbus_fast'
     ok "Dependencies work on this system"
     exit 0

@@ -2,16 +2,18 @@
 
 ## 1.2.0
 
+### Removed
+- **X11 support.** OkaWhisp needs a Wayland session; 1.1 was the last version for X11. Own voice commands that call `xdotool` must be changed. The Telegram example is gone.
+
 ### Added
-- Wayland: OkaWhisp can use the **desktop portals** (GlobalShortcuts and RemoteDesktop) for the shortcut and for typing. New installations use them where the desktop offers both (e.g. GNOME 48+); no system rule is needed then. The desktop asks for permission once and suggests Ctrl+Alt+Space.
+- OkaWhisp can use the **desktop portals** (GlobalShortcuts and RemoteDesktop) for the shortcut and for typing. New installations use them where the desktop offers both (e.g. GNOME 48+); no system rule is needed then. The desktop asks for permission and suggests Ctrl+Alt+Space.
 - `[wayland] method` and `portal_shortcut` in the config; `install.sh --kernel-input` for a single-key hotkey.
+- Keyboards connected while OkaWhisp is running (USB, docks, Bluetooth) work without a restart.
+- A desktop notification if OkaWhisp has no keyboard access or runs in an X11 session.
 
 ### Changed
 - Existing installations and desktops without these portals (e.g. COSMIC, GNOME before 48) keep using `/dev/input` and `/dev/uinput`.
-- On Wayland `xdotool` and `xclip` are no longer required.
-
-### Deprecated
-- **X11** still works, but will be removed in 2.0.
+- `xdotool`, `xclip` and `pynput` are no longer needed; `wl-clipboard` is required.
 
 ## 1.1.0
 
