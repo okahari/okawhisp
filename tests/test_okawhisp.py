@@ -457,3 +457,16 @@ def test_vad_falls_back_to_onnx(ow, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=load))
     assert ow.load_vad_model() == "onnx-model"
+
+
+def test_missing_uinput_access_is_an_oserror(ow, monkeypatch):
+    class UInputError(Exception):   # like evdev's
+        pass
+
+    def no_access(*a, **kw):
+        raise UInputError('"/dev/uinput" cannot be opened for writing')
+
+    ecodes = SimpleNamespace(EV_KEY=1, KEY_ESC=1, KEY_MICMUTE=248)
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(UInput=no_access, ecodes=ecodes))
+    with pytest.raises(OSError, match="cannot be opened"):
+        ow._open_virtual_keyboard()

@@ -1062,7 +1062,10 @@ def _open_virtual_keyboard():
     if _uinput is None:
         from evdev import UInput, ecodes
         # Full key range, so that udev/libinput classify it as a keyboard.
-        _uinput = UInput({ecodes.EV_KEY: list(range(ecodes.KEY_ESC, ecodes.KEY_MICMUTE + 1))}, name=UINPUT_NAME)
+        try:
+            _uinput = UInput({ecodes.EV_KEY: list(range(ecodes.KEY_ESC, ecodes.KEY_MICMUTE + 1))}, name=UINPUT_NAME)
+        except Exception as e:   # evdev's UInputError is not an OSError
+            raise OSError(str(e)) from e
         time.sleep(0.5)
     return _uinput
 
