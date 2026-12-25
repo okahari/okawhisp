@@ -470,3 +470,23 @@ def test_missing_uinput_access_is_an_oserror(ow, monkeypatch):
     monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(UInput=no_access, ecodes=ecodes))
     with pytest.raises(OSError, match="cannot be opened"):
         ow._open_virtual_keyboard()
+
+
+def test_mic_check_gives_up_when_the_stream_has_ended(ow, monkeypatch):
+    reads = []
+
+    def ended(*a, **kw):
+        reads.append(1)
+        raise OSError("Audio stream ended (parec terminated)")
+
+    monkeypatch.setattr(ow, "_read_chunk", ended)
+    monkeypatch.setattr(ow, "_audio_proc", object())
+    assert ow._check_mic_ready(max_wait_s=1.0) is False
+    assert len(reads) == 1
+
+
+def test_wait_for_audio_service_until_it_is_back(ow, monkeypatch):
+    results = [1, 1, 0]
+    monkeypatch.setattr(ow.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=results.pop(0)))
+    assert ow._wait_for_audio_service(timeout=3.0) is True
+    assert results == []

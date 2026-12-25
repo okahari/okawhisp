@@ -1314,6 +1314,20 @@ def _mic_device_info() -> str:
     return "parec (system default mic)"
 
 
+def _wait_for_audio_service(timeout: float = 5.0) -> bool:
+    """Wait until PipeWire/PulseAudio answers, e.g. while it restarts after a crash or update."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if subprocess.run(["pactl", "info"], capture_output=True, timeout=2).returncode == 0:
+                return True
+        except (subprocess.SubprocessError, OSError):
+            pass
+        time.sleep(0.2)
+    log.warning(f"  ⚠️  Audio service not reachable after {timeout:.0f}s")
+    return False
+
+
 def _check_mic_ready(max_wait_s: float = 5.0, n_stable_reads: int = 3) -> bool:
     """Checks mic readiness: N consecutive successful reads with non-zero audio.
 
@@ -1344,6 +1358,8 @@ def _check_mic_ready(max_wait_s: float = 5.0, n_stable_reads: int = 3) -> bool:
         except Exception as ex:
             consecutive_ok = 0
             log.warning(f"  MIC-CHECK read {attempts}: FAILED ({ex})")
+            if _audio_proc is None or "stream ended" in str(ex):
+                return False   # parec is gone, more reads cannot succeed
 
         if consecutive_ok >= n_stable_reads and seen_nonzero:
             log.info(f"  ✅ Microphone ready after {attempts} read(s) ({n_stable_reads} consecutive OK, non-zero audio)")
@@ -2316,6 +2332,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         log.warning("  [2] Mic not ready — attempting stream reopen...")
         try:
             _close_audio_stream("mic-not-ready")
+            _wait_for_audio_service()
             _open_audio_stream()
             log.info("  [2] Stream reopened — second readiness check...")
             mic_ready = _check_mic_ready(max_wait_s=2.0)
