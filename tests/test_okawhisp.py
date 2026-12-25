@@ -1,5 +1,7 @@
+import sys
 import time
 import wave
+from types import SimpleNamespace
 
 try:
     import tomllib
@@ -324,3 +326,167 @@ def test_tray_marks_copied_entry(tray_mod):
 def test_tray_check_png_is_valid(tray_mod):
     data = tray_mod.png_bytes(tray_mod.render_check(32))
     assert data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB`\x82")
+
+
+# ── Watch mode is opt-in ───────────────────────────────────────────────────
+def test_watch_mode_is_off_by_default(ow):
+    assert ow.WATCH_ACTIVE is False
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_recording_leaves_watch_mode_unchanged(ow, monkeypatch, active):
+    monkeypatch.setattr(ow, "WATCH_ACTIVE", active)
+    monkeypatch.setattr(ow, "_run_voice_input", lambda **kw: None)
+    monkeypatch.setattr(ow, "_restore_bt_profile_if_switched", lambda: None)
+    monkeypatch.setattr(ow, "_schedule_idle_close", lambda *a, **kw: None)
+    monkeypatch.setattr(ow, "_watch_yielded_event", SimpleNamespace(clear=lambda: None, wait=lambda timeout: True))
+    ow.do_voice_input()
+    assert ow.WATCH_ACTIVE is active
+
+
+def test_action_finds_commands_in_local_bin(ow, monkeypatch, tmp_path):
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    script = bin_dir / "okawhispctl"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(ow.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert ow._run_action_trigger({"name": "x", "command": "okawhispctl"}, "hi") == (True, "ok")
+
+
+# ── Right Ctrl hotkey (X11 listener, pynput stubbed) ───────────────────────
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        (["+ctrl_r", "-ctrl_r"], [False]),              # tap → toggle recording
+        (["+ctrl_r", "+c", "-c", "-ctrl_r"], []),       # Ctrl+C → no recording
+        (["+ctrl_l", "-ctrl_l"], []),                   # left Ctrl → nothing
+        (["+ctrl_r", "wait", "-ctrl_r"], [True]),       # hold → push-to-talk
+    ],
+)
+def test_right_ctrl_hotkey(ow, monkeypatch, events, expected):
+    calls = []
+    monkeypatch.setattr(ow, "do_voice_input", lambda ptt_mode=False, **kw: calls.append(ptt_mode))
+    monkeypatch.setattr(ow, "play_sound", lambda *a, **kw: None)
+    ow._recording_ready_event.set()
+    ow._recording_stopped_event.set()
+
+    class Listener:
+        def __init__(self, on_press, on_release):
+            self.handlers = {"+": on_press, "-": on_release}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def join(self):
+            for ev in events:
+                if ev == "wait":
+                    time.sleep(0.5)
+                else:
+                    self.handlers[ev[0]](ev[1:])
+            time.sleep(0.4)  # let the delayed push-to-talk check run
+            ow.should_exit = True
+
+    keys = {f"f{i}": f"f{i}" for i in range(1, 13)}
+    key_ns = SimpleNamespace(ctrl_r="ctrl_r", alt_gr="alt_gr", **keys)
+    keyboard = SimpleNamespace(Key=key_ns, Listener=Listener)
+    monkeypatch.setitem(sys.modules, "pynput", SimpleNamespace(keyboard=keyboard))
+    ow.listen_keyboard_hotkey("RIGHT_CTRL")
+    assert calls == expected
+
+
+@pytest.mark.parametrize(("watch", "expected"), [(False, ["close", "open"]), (True, ["open"])])
+def test_recording_discards_audio_from_before_the_key_press(ow, monkeypatch, watch, expected):
+    calls = []
+    monkeypatch.setattr(ow, "WATCH_ACTIVE", watch)
+    monkeypatch.setattr(ow, "_close_audio_stream", lambda *a, **kw: calls.append("close"))
+    monkeypatch.setattr(ow, "_open_audio_stream", lambda: calls.append("open"))
+    monkeypatch.setattr(ow, "_mic_device_info", lambda: "test")
+    monkeypatch.setattr(ow, "notify", lambda *a, **kw: None)
+    ow._run_voice_input()  # _audio_proc is None → returns after opening
+    assert calls == expected
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_mp3_plays_without_ffmpeg(ow, monkeypatch, tmp_path, supported):
+    mp3 = tmp_path / "start.mp3"
+    mp3.write_bytes(b"x")
+    played = []
+
+    def no_ffmpeg(*a, **kw):
+        raise FileNotFoundError("ffmpeg")
+
+    monkeypatch.setattr(ow.subprocess, "run", no_ffmpeg)
+    monkeypatch.setattr(ow, "_paplay_supports_mp3", lambda: supported)
+    monkeypatch.setattr(ow, "_spawn_paplay", lambda path, *a, **kw: played.append(path) or True)
+    assert ow._play_audio_file(str(mp3)) is supported
+    assert played == ([str(mp3)] if supported else [])
+
+
+# ── Wayland typing ─────────────────────────────────────────────────────────
+def test_wayland_paste_presses_keys_in_order(ow, monkeypatch):
+    names = ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V"]
+    ecodes = SimpleNamespace(EV_KEY=1, **{n: n for n in names})
+    events = []
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(ecodes=ecodes))
+    monkeypatch.setattr(ow, "_uinput", SimpleNamespace(write=lambda t, c, v: events.append((c, v)), syn=lambda: None))
+    ow._press_keys(*names)
+    assert events == [(n, 1) for n in names] + [(n, 0) for n in reversed(names)]
+
+
+def test_wayland_typing_reports_missing_uinput_access(ow, monkeypatch):
+    def denied(*keys):
+        raise PermissionError("/dev/uinput")
+
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setattr(ow, "_press_keys", denied)
+    monkeypatch.setattr(ow.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=None))
+    assert ow.type_text("hi") is False
+
+
+def test_vad_falls_back_to_onnx(ow, monkeypatch):
+    """PyTorch >= 2.16 has no torch.jit.load."""
+    def load(onnx=False):
+        if not onnx:
+            raise AttributeError("module 'torch.jit' has no attribute 'load'")
+        return "onnx-model"
+
+    monkeypatch.setitem(sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=load))
+    assert ow.load_vad_model() == "onnx-model"
+
+
+def test_missing_uinput_access_is_an_oserror(ow, monkeypatch):
+    class UInputError(Exception):   # like evdev's
+        pass
+
+    def no_access(*a, **kw):
+        raise UInputError('"/dev/uinput" cannot be opened for writing')
+
+    ecodes = SimpleNamespace(EV_KEY=1, KEY_ESC=1, KEY_MICMUTE=248)
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(UInput=no_access, ecodes=ecodes))
+    with pytest.raises(OSError, match="cannot be opened"):
+        ow._open_virtual_keyboard()
+
+
+def test_mic_check_gives_up_when_the_stream_has_ended(ow, monkeypatch):
+    reads = []
+
+    def ended(*a, **kw):
+        reads.append(1)
+        raise OSError("Audio stream ended (parec terminated)")
+
+    monkeypatch.setattr(ow, "_read_chunk", ended)
+    monkeypatch.setattr(ow, "_audio_proc", object())
+    assert ow._check_mic_ready(max_wait_s=1.0) is False
+    assert len(reads) == 1
+
+
+def test_wait_for_audio_service_until_it_is_back(ow, monkeypatch):
+    results = [1, 1, 0]
+    monkeypatch.setattr(ow.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=results.pop(0)))
+    assert ow._wait_for_audio_service(timeout=3.0) is True
+    assert results == []

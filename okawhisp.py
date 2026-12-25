@@ -19,7 +19,7 @@ Config File (optional):
   ~/.config/okawhisp/config.toml  →  set defaults, no CLI needed
 
 Usage:
-  python okawhisp.py                          # Default: Pause, medium, German
+  python okawhisp.py                          # Default: right Ctrl, medium, German
   python okawhisp.py --key F8                 # Different hotkey
   python okawhisp.py --key PAUSE              # Explicit Pause/Break hotkey
   python okawhisp.py --key ALT_GR             # AltGr (not recommended — collides with typing)
@@ -31,6 +31,7 @@ Usage:
   python okawhisp.py --prompt "NestJS, Flutter"  # Context hints
 """
 
+import functools
 import subprocess
 import threading
 import time
@@ -173,7 +174,7 @@ def load_config() -> dict:
 
     Example config.toml:
         [recording]
-        key = "PAUSE"
+        key = "RIGHT_CTRL"
         model = "large-v3"
         language = "de"
         engine = "faster"
@@ -235,7 +236,9 @@ _idle_timer_lock = threading.Lock()
 
 CONTROL_SOCKET_PATH = str(Path.home() / ".local" / "share" / "okawhisp" / "control.sock")
 
-WATCH_ACTIVE = True
+COMPUTE_TYPE = None       # GPU precision for faster-whisper (None = float16)
+
+WATCH_ACTIVE = False     # opt-in: [watch] enabled = true, or `okawhisp watch start`
 WATCH_UNTIL_TS = None
 
 ACTION_TRIGGERS = []
@@ -291,7 +294,7 @@ def load_model_faster_whisper(model_size, device):
     """Load faster-whisper model (4x faster than OpenAI)"""
     from faster_whisper import WhisperModel
 
-    compute_type = "float16" if device == "cuda" else "int8"
+    compute_type = (COMPUTE_TYPE or "float16") if device == "cuda" else "int8"
     return _load_whisper_model(WhisperModel, model_size, device=device,
                                compute_type=compute_type, cpu_threads=4)
 
@@ -326,8 +329,14 @@ def load_vad_model():
     global _vad_model
     try:
         from silero_vad import load_silero_vad
-        _vad_model = load_silero_vad()
-        _vad_model.eval()
+        try:
+            _vad_model = load_silero_vad()
+            _vad_model.eval()
+        except Exception as e:
+            # Newer PyTorch versions no longer load TorchScript models. The ONNX
+            # variant gives the same result; onnxruntime comes with faster-whisper.
+            log.info(f"  silero-vad: TorchScript not usable ({e}) — using ONNX")
+            _vad_model = load_silero_vad(onnx=True)
         log.info("  ✅ silero-vad loaded (VAD active)")
         return _vad_model
     except Exception as e:
@@ -719,6 +728,16 @@ def _play_pcm_sound(samples, sample_rate=44100, label: str = "pcm"):
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _paplay_supports_mp3() -> bool:
+    """True if paplay plays MP3 itself (libsndfile >= 1.1)."""
+    try:
+        r = subprocess.run(["paplay", "--list-file-formats"], capture_output=True, text=True, timeout=5)
+        return "MPEG-1/2 Audio" in r.stdout
+    except Exception:
+        return False
+
+
 def _play_audio_file(file_path, blocking: bool = False, label: str = "file"):
     """Play an audio file via paplay (PulseAudio/PipeWire).
 
@@ -739,8 +758,10 @@ def _play_audio_file(file_path, blocking: bool = False, label: str = "file"):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
                 )
             except Exception as e:
-                log.warning(f"  Sound: ffmpeg convert failed: {e}")
-                return False
+                if not _paplay_supports_mp3():
+                    log.warning(f"  Sound: ffmpeg convert failed: {e}")
+                    return False
+                wav_path = file_path  # no ffmpeg needed
         play_path = wav_path
 
     return _spawn_paplay(play_path, label, blocking=blocking)
@@ -1022,22 +1043,49 @@ def _gpu_memory_summary() -> str:
         return ""
 
 
-def _use_ydotool():
-    """Wayland-native terminals (e.g. gnome-terminal) aren't XWayland clients, so
-    xdotool's XTEST events never reach them even though xdotool reports success.
-    ydotool injects via a virtual uinput keyboard, which every compositor sees."""
-    return (
-        sys.platform.startswith("linux")
-        and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-        and shutil.which("ydotool") is not None
-    )
+def _is_wayland() -> bool:
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
+
+UINPUT_NAME = "okawhisp-virtual-keyboard"
+_uinput = None
+
+
+def _open_virtual_keyboard():
+    """Virtual keyboard for Wayland (needs write access to /dev/uinput).
+
+    xdotool's XTEST events never reach native Wayland windows even though
+    xdotool reports success; a uinput device is seen by every compositor.
+    Opened once and kept: compositors need a moment to pick up a new device.
+    """
+    global _uinput
+    if _uinput is None:
+        from evdev import UInput, ecodes
+        # Full key range, so that udev/libinput classify it as a keyboard.
+        try:
+            _uinput = UInput({ecodes.EV_KEY: list(range(ecodes.KEY_ESC, ecodes.KEY_MICMUTE + 1))}, name=UINPUT_NAME)
+        except Exception as e:   # evdev's UInputError is not an OSError
+            raise OSError(str(e)) from e
+        time.sleep(0.5)
+    return _uinput
+
+
+def _press_keys(*names: str):
+    """Press a key combination, e.g. ("KEY_LEFTCTRL", "KEY_V"). Raises OSError without uinput access."""
+    from evdev import ecodes
+    kbd = _open_virtual_keyboard()
+    codes = [getattr(ecodes, n) for n in names]
+    for value, seq in ((1, codes), (0, codes[::-1])):
+        for code in seq:
+            kbd.write(ecodes.EV_KEY, code, value)
+            kbd.syn()
+            time.sleep(0.005)
 
 
 def type_text(text):
     """Type text into the active window (clipboard+paste under Wayland, xdotool under X11).
 
-    ydotool's 'type' maps characters through a US-QWERTY table baked into the
-    binary — it ignores the system's actual layout. On a Swiss/German QWERTZ
+    Sending single key codes would depend on the keyboard layout. On a Swiss/German QWERTZ
     layout that swaps y/z and other symbols, and it has no mapping at all for
     umlauts/ß, silently stopping mid-string the moment it hits one. Clipboard
     paste sidesteps per-character mapping entirely: wl-copy transfers raw
@@ -1046,7 +1094,7 @@ def type_text(text):
     kitty, alacritty, ...) deliberately use Ctrl+Shift+V for paste instead —
     and it's unaffected by the y/z swap either way.
     """
-    if _use_ydotool() and shutil.which("wl-copy") and shutil.which("wl-paste"):
+    if _is_wayland():
         old_clip = None
         try:
             old_clip = subprocess.run(
@@ -1057,11 +1105,11 @@ def type_text(text):
         try:
             subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
             time.sleep(0.05)
-            subprocess.run(['ydotool', 'key', 'ctrl+shift+v'], check=True, timeout=5)
+            _press_keys("KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V")
             time.sleep(0.15)
             return True
-        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-            print(f"  ydotool/wl-copy Error: {e}")
+        except (subprocess.SubprocessError, OSError, ImportError) as e:
+            log.warning(f"  Wayland paste failed: {e}")
             return False
         finally:
             if old_clip is not None:
@@ -1266,6 +1314,20 @@ def _mic_device_info() -> str:
     return "parec (system default mic)"
 
 
+def _wait_for_audio_service(timeout: float = 5.0) -> bool:
+    """Wait until PipeWire/PulseAudio answers, e.g. while it restarts after a crash or update."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if subprocess.run(["pactl", "info"], capture_output=True, timeout=2).returncode == 0:
+                return True
+        except (subprocess.SubprocessError, OSError):
+            pass
+        time.sleep(0.2)
+    log.warning(f"  ⚠️  Audio service not reachable after {timeout:.0f}s")
+    return False
+
+
 def _check_mic_ready(max_wait_s: float = 5.0, n_stable_reads: int = 3) -> bool:
     """Checks mic readiness: N consecutive successful reads with non-zero audio.
 
@@ -1296,6 +1358,8 @@ def _check_mic_ready(max_wait_s: float = 5.0, n_stable_reads: int = 3) -> bool:
         except Exception as ex:
             consecutive_ok = 0
             log.warning(f"  MIC-CHECK read {attempts}: FAILED ({ex})")
+            if _audio_proc is None or "stream ended" in str(ex):
+                return False   # parec is gone, more reads cannot succeed
 
         if consecutive_ok >= n_stable_reads and seen_nonzero:
             log.info(f"  ✅ Microphone ready after {attempts} read(s) ({n_stable_reads} consecutive OK, non-zero audio)")
@@ -1684,7 +1748,7 @@ def _schedule_idle_close(seconds: int = IDLE_CLOSE_SECONDS, reason: str = "idle-
             _idle_close_timer = None
         # Defer close while recording or while watch loop is actively reading.
         if _recording_lock.locked() or (WATCH_ACTIVE and not WATCH_SUSPENDED):
-            _schedule_idle_close(seconds=seconds, reason=reason)
+            _schedule_idle_close(seconds=max(1, seconds), reason=reason)
             return
         _close_audio_stream(reason=reason)
 
@@ -1809,6 +1873,8 @@ def _run_action_trigger(trig, text, raw_text=None):
         return False, "trigger has no command"
 
     env = os.environ.copy()
+    # The systemd user service often lacks ~/.local/bin, where okawhispctl lives.
+    env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', os.defpath)}"
     values = {
         "TEXT": text or "",
         "TEXT_RAW": raw_text if raw_text is not None else (text or ""),
@@ -2064,6 +2130,7 @@ def _watch_loop():
     segment_frames = []
     segment_chunk_count = 0
     silence_streak = 0
+    mic_in_use = False  # True once this loop has read from the mic
 
     while not should_exit:
         now = time.time()
@@ -2081,12 +2148,18 @@ def _watch_loop():
                 segment_chunk_count = 0
                 silence_streak = 0
                 log.debug("  [watch] segment discarded (suspended)")
+            # Watch was turned off or expired: release the mic (this loop
+            # cancelled any pending idle-close timer while it was reading).
+            if mic_in_use and not WATCH_ACTIVE and not _recording_lock.locked():
+                mic_in_use = False
+                _schedule_idle_close(3, "watch-off")
             _watch_yielded_event.set()
             time.sleep(0.05)
             continue
 
         # Ensure stream is open and active
         try:
+            mic_in_use = True
             _cancel_idle_close_timer()
             pre_epoch = _audio_epoch
             if _audio_proc is not None and _audio_proc.poll() is not None:
@@ -2179,7 +2252,7 @@ def do_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
     ptt_mode: If True, Push-to-Talk mode (stop on key release, send with Enter)
     skip_start_sound: If True, start sound was already played (PTT mode)
     """
-    global _ptt_stop_requested, WATCH_SUSPENDED, WATCH_ACTIVE, WATCH_UNTIL_TS
+    global _ptt_stop_requested, WATCH_SUSPENDED
 
     if not _recording_lock.acquire(blocking=False):
         log.debug("Hotkey ignored — recording already running (lock held)")
@@ -2209,14 +2282,8 @@ def do_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         _restore_bt_profile_if_switched()
         _ptt_stop_requested = False
         WATCH_SUSPENDED = False
-        # Key press always re-enables watch mode if it was disabled.
-        # (Triggers only fire in watch mode, not during key recordings.)
-        if not WATCH_ACTIVE:
-            WATCH_ACTIVE = True
-            WATCH_UNTIL_TS = None
-            log.info("  🎙️  Watch mode re-enabled by key press")
         _recording_lock.release()
-        _schedule_idle_close(seconds=IDLE_CLOSE_SECONDS, reason="post-record-idle")
+        _schedule_idle_close(seconds=IDLE_CLOSE_SECONDS if WATCH_ACTIVE else 0, reason="post-record-idle")
         if _tray is not None:
             _tray.set_recording(False)
         log.info("◀  Recording sequence finished")
@@ -2234,6 +2301,10 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
     # Reuse existing parec if running (avoids BT mic disruption on close/reopen).
     # The epoch guard in _close_audio_stream prevents the watch-loop race condition
     # that originally motivated the "fresh parec" approach.
+    # Only the watch loop keeps an open stream drained. Without it, audio from
+    # before the key press piles up and would be transcribed → start fresh.
+    if not WATCH_ACTIVE:
+        _close_audio_stream("stale-buffer")
     _open_audio_stream()
 
     # ── 1. Check stream status ─────────────────────────────────────
@@ -2261,6 +2332,7 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         log.warning("  [2] Mic not ready — attempting stream reopen...")
         try:
             _close_audio_stream("mic-not-ready")
+            _wait_for_audio_service()
             _open_audio_stream()
             log.info("  [2] Stream reopened — second readiness check...")
             mic_ready = _check_mic_ready(max_wait_s=2.0)
@@ -2292,8 +2364,9 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         notify("🔴 PTT Recording", "Speak...")
 
     # ── 2c. Drain stale buffer after start sound ──────────────────
-    # Read and discard ~0.5s of buffered audio to get fresh data.
-    drain_count = max(1, int(0.5 * SAMPLE_RATE / CHUNK_SIZE))
+    # Read and discard ~0.5s of buffered audio to get fresh data. Not in PTT
+    # mode: no start sound to skip, and it would cut off the first words.
+    drain_count = 0 if skip_start_sound else max(1, int(0.5 * SAMPLE_RATE / CHUNK_SIZE))
     for _ in range(drain_count):
         try:
             _read_chunk(_audio_stream, CHUNK_SIZE)
@@ -2431,8 +2504,8 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         if ptt_mode:
             time.sleep(0.1)
             try:
-                if _use_ydotool():
-                    subprocess.run(['ydotool', 'key', 'enter'], check=True, timeout=2)
+                if _is_wayland():
+                    _press_keys("KEY_ENTER")
                 else:
                     subprocess.run(['xdotool', 'key', 'Return'], check=True, timeout=2)
                 log.info("  [8] ⏎  PTT mode: Enter pressed (message sent)")
@@ -2469,6 +2542,9 @@ def listen_keyboard_hotkey(hotkey):
         pause_key = getattr(keyboard.Key, 'pause', None)
         if pause_key is not None:
             key_map.update({'PAUSE': pause_key, 'BREAK': pause_key})
+        ctrl_r_key = getattr(keyboard.Key, 'ctrl_r', None)
+        if ctrl_r_key is not None:
+            key_map.update({'RIGHT_CTRL': ctrl_r_key, 'CTRL_R': ctrl_r_key, 'RCTRL': ctrl_r_key})
         scroll_lock_key = getattr(keyboard.Key, 'scroll_lock', None)
         if scroll_lock_key is not None:
             key_map['SCROLL_LOCK'] = scroll_lock_key
@@ -2541,6 +2617,9 @@ def listen_keyboard_hotkey(hotkey):
 
         def on_press(key):
             if not is_hotkey(key):
+                # Hotkey used as a modifier (e.g. right Ctrl+C) → not a recording request
+                if not ptt_state['ptt_active']:
+                    ptt_state['press_time'] = None
                 return
 
             # Debug: Log every hotkey press
@@ -2590,7 +2669,9 @@ def listen_keyboard_hotkey(hotkey):
             # Debug: Log every hotkey release
             log.debug(f"🔑 Hotkey RELEASE detected: {key}")
 
-            press_duration = time.time() - ptt_state['press_time'] if ptt_state['press_time'] else 0
+            if ptt_state['press_time'] is None:
+                return  # press was ignored or cancelled by a key combination
+            press_duration = time.time() - ptt_state['press_time']
             was_ptt = ptt_state['ptt_active']
 
             # Reset state
@@ -2668,6 +2749,7 @@ def listen_evdev_hotkey(hotkey):
         'F9': ecodes.KEY_F9, 'F10': ecodes.KEY_F10, 'F11': ecodes.KEY_F11, 'F12': ecodes.KEY_F12,
         'PAUSE': ecodes.KEY_PAUSE, 'BREAK': ecodes.KEY_PAUSE,
         'SCROLL_LOCK': ecodes.KEY_SCROLLLOCK,
+        'RIGHT_CTRL': ecodes.KEY_RIGHTCTRL, 'CTRL_R': ecodes.KEY_RIGHTCTRL, 'RCTRL': ecodes.KEY_RIGHTCTRL,
     }
     target_code = key_code_map.get(hotkey_norm)
     if target_code is None and not is_altgr_hotkey:
@@ -2685,7 +2767,7 @@ def listen_evdev_hotkey(hotkey):
 
     keyboards = [
         d for d in devices
-        if ecodes.EV_KEY in d.capabilities() and ecodes.KEY_A in d.capabilities()[ecodes.EV_KEY]
+        if d.name != UINPUT_NAME and ecodes.KEY_A in d.capabilities().get(ecodes.EV_KEY, [])
     ]
     for d in devices:
         if d not in keyboards:
@@ -2772,11 +2854,16 @@ def listen_evdev_hotkey(hotkey):
                     dev = sel_key.fileobj
                     try:
                         for event in dev.read():
-                            if event.type == ecodes.EV_KEY and is_hotkey_code(event.code):
+                            if event.type != ecodes.EV_KEY:
+                                continue
+                            if is_hotkey_code(event.code):
                                 if event.value == 1:
                                     handle_press()
                                 elif event.value == 0:
                                     handle_release()
+                            elif event.value == 1 and not ptt_state['ptt_active']:
+                                # Hotkey used as a modifier (e.g. right Ctrl+C)
+                                ptt_state['press_time'] = None
                     except BlockingIOError:
                         continue
             except Exception as e:
@@ -2821,7 +2908,7 @@ def main():
     global WHISPER_API_BASE_URL, WHISPER_API_KEY, WHISPER_API_MODEL
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
-    global CPU_FALLBACK_MAX_S, TRANSCRIPT_NOTIFY_S, TRAY_ENABLED, NOTIFY_SECONDS
+    global COMPUTE_TYPE, CPU_FALLBACK_MAX_S, TRANSCRIPT_NOTIFY_S, TRAY_ENABLED, NOTIFY_SECONDS
 
     _setup_logging()
     if not shutil.which("parec"):
@@ -2844,6 +2931,8 @@ def main():
         log.info(f"  Config: device override = {INPUT_DEVICE}")
 
     # Config values as defaults (CLI overrides these)
+    if rec.get("compute_type"):
+        COMPUTE_TYPE = str(rec["compute_type"])
     if rec.get("cpu_fallback_max_seconds") is not None:
         CPU_FALLBACK_MAX_S = int(rec["cpu_fallback_max_seconds"])
     if vad.get("enabled") is not None:    VAD_ENABLED        = vad["enabled"]
@@ -2869,7 +2958,7 @@ def main():
             IDLE_CLOSE_SECONDS = int(watch_cfg["idle_auto_close_seconds"])
         except Exception:
             pass
-    WATCH_ACTIVE = IDLE_CLOSE_SECONDS > 0
+    WATCH_ACTIVE = watch_cfg.get("enabled") is True
 
     if watch_cfg.get("max_segment_ms") is not None:
         try:
@@ -2913,8 +3002,8 @@ Examples:
 Config file: ~/.config/okawhisp/config.toml
         """
     )
-    parser.add_argument('--key', default=rec.get('key', 'PAUSE'),
-                        help='Recording hotkey (PAUSE, SCROLL_LOCK, ALT_GR, or F1-F12, default: PAUSE)')
+    parser.add_argument('--key', default=rec.get('key', 'RIGHT_CTRL'),
+                        help='Recording hotkey (RIGHT_CTRL, PAUSE, SCROLL_LOCK, ALT_GR, or F1-F12, default: RIGHT_CTRL)')
     parser.add_argument('--model', default=rec.get('model', 'medium'),
                         help='Whisper Model: tiny/base/small/medium/large-v3 (default: medium)')
     parser.add_argument('--language', default=rec.get('language', 'de'),
@@ -2964,7 +3053,7 @@ Config file: ~/.config/okawhisp/config.toml
     log.info(f"   Log file: {LOG_FILE}")
     log.info("=" * 60)
     log.info(f"  ⚙️  idle_auto_close_seconds={IDLE_CLOSE_SECONDS} | triggers={len(ACTION_TRIGGERS)}")
-    log.info(f"  ⚙️  watch: VAD-based | max_seg={WATCH_MAX_SEGMENT_MS}ms silence={WATCH_SILENCE_MS}ms min_seg={WATCH_MIN_SEGMENT_MS}ms")
+    log.info(f"  ⚙️  watch: {'on' if WATCH_ACTIVE else 'off'} | VAD-based | max_seg={WATCH_MAX_SEGMENT_MS}ms silence={WATCH_SILENCE_MS}ms min_seg={WATCH_MIN_SEGMENT_MS}ms")
 
     # Signal Handler
     def signal_handler(sig, frame):
@@ -2993,20 +3082,19 @@ Config file: ~/.config/okawhisp/config.toml
         sys.exit(1)
 
     # Wayland: xdotool/XTEST can't reach native Wayland clients (e.g. gnome-terminal),
-    # so typing goes through clipboard+paste (wl-copy + ydotool Ctrl+V) instead —
-    # see type_text() for why ydotool's own 'type' can't be used directly.
-    session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
-    if session_type == "wayland":
-        missing = [t for t in ("ydotool", "wl-copy", "wl-paste") if not shutil.which(t)]
-        if not missing:
-            print("  ✅ Wayland detected — typing via clipboard+paste (wl-copy + ydotool)")
-            if not os.path.exists("/tmp/.ydotool_socket"):
-                print("  ⚠️  ydotoold socket not found — typing may be unreliable. Check: systemctl --user status ydotoold")
-                log.warning("  ydotoold socket missing — typing may silently fail")
+    # so typing goes through clipboard + paste from a virtual keyboard instead.
+    if _is_wayland():
+        problems = [f"{t} not found (install wl-clipboard)" for t in ("wl-copy", "wl-paste") if not shutil.which(t)]
+        try:
+            _open_virtual_keyboard()
+        except (OSError, ImportError) as e:
+            problems.append(f"no access to /dev/uinput ({e}) — run the installer again")
+        if problems:
+            for problem in problems:
+                print(f"  ⚠️  Wayland typing will not work: {problem}")
+                log.warning(f"  Wayland typing will not work: {problem}")
         else:
-            print(f"  ⚠️  Wayland detected, but missing: {', '.join(missing)} — typing will likely fail.")
-            print("     Install via: sudo apt install ydotool ydotoold wl-clipboard")
-            log.warning(f"  Wayland session detected, missing tools: {', '.join(missing)}")
+            print("  ✅ Wayland detected — typing via clipboard + paste")
     print()
 
     # GPU check
@@ -3129,7 +3217,7 @@ Config file: ~/.config/okawhisp/config.toml
         dev_info = _mic_device_info()
         print(f"  ✅ Audio initialized via parec (idle-close={IDLE_CLOSE_SECONDS}s)")
         log.info(f"  ✅ parec initialized | Input device: {dev_info}")
-        _schedule_idle_close(seconds=IDLE_CLOSE_SECONDS, reason="startup-idle")
+        _schedule_idle_close(seconds=IDLE_CLOSE_SECONDS if WATCH_ACTIVE else 0, reason="startup-idle")
     except Exception as e:
         log.error(f"  ❌ Audio initialization failed: {e}")
         print(f"  ❌ Audio initialization failed: {e}")
@@ -3158,7 +3246,7 @@ Config file: ~/.config/okawhisp/config.toml
     # Prefer evdev on Wayland (pynput can't see keys outside XWayland focus);
     # otherwise try pynput first and fall back to evdev, then to Enter-key input.
     is_linux = sys.platform.startswith("linux")
-    on_wayland = is_linux and session_type == "wayland"
+    on_wayland = is_linux and _is_wayland()
 
     started = listen_evdev_hotkey(args.key) if on_wayland else False
     if not started:

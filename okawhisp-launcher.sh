@@ -17,6 +17,14 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 SCRIPT_PATH="${INSTALL_DIR}/okawhisp.py"
+
+# After a distribution upgrade the venv points to a new Python version without our packages.
+if ! "${PYTHON_BIN}" -c 'import sys, importlib.util as u; sys.exit(u.find_spec("numpy") is None)'; then
+  echo "okawhisp-launcher: Python packages missing for $("${PYTHON_BIN}" --version 2>&1) — run the installer again" >&2
+  notify-send -u critical "❌ OkaWhisp needs a reinstall" \
+    "The system's Python version has changed. Please run the installer again." 2>/dev/null || true
+  exit 78
+fi
 USER_ID="$(id -u)"
 USER_NAME="${USER:-$(id -un)}"
 
@@ -56,6 +64,21 @@ else
   else
     xauthority_path="/run/user/${USER_ID}/gdm/Xauthority"
   fi
+fi
+
+# Some compositors do not import these into the systemd user environment;
+# OkaWhisp needs them to choose between the X11 and the Wayland method.
+if [[ -z "${XDG_SESSION_TYPE:-}" && -n "${session_id}" ]]; then
+  XDG_SESSION_TYPE="$(loginctl show-session "${session_id}" -p Type --value 2>/dev/null | tr -d '\n')"
+fi
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-}"
+if [[ "${XDG_SESSION_TYPE}" == "wayland" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  for wl_socket in "/run/user/${USER_ID}"/wayland-*; do
+    if [[ -S "${wl_socket}" ]]; then
+      export WAYLAND_DISPLAY="${wl_socket##*/}"
+      break
+    fi
+  done
 fi
 
 export DISPLAY="${display_name}"

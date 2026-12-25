@@ -24,3 +24,26 @@ jobs:
         run: shellcheck -S warning install.sh okawhisp-launcher.sh
       - name: Tests
         run: pytest -q
+
+  # Do the installer's packages exist and does evdev build on each distribution?
+  distro-deps:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - debian:12
+          - debian:13
+          - fedora:latest
+          - archlinux:latest
+          - opensuse/tumbleweed:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies in ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} sh -c '
+            if command -v pacman >/dev/null; then pacman -Syu --noconfirm >/dev/null; fi
+            bash /src/install.sh --deps-only'
