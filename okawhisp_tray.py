@@ -38,6 +38,9 @@ LABEL_CHARS = 60
 
 ITEM_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
+# GNOME's AppIndicator extension waits for a double click before it opens the
+# menu if the item has an Activate method. Without it, one left click is enough.
+ON_GNOME = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
 WATCHER_NAME = "org.kde.StatusNotifierWatcher"
 WATCHER_PATH = "/StatusNotifierWatcher"
 DBUS_NAME = "org.freedesktop.DBus"
@@ -188,7 +191,7 @@ class _Item(ServiceInterface):
     def Menu(self) -> "o":
         return MENU_PATH
 
-    @method()
+    @method(disabled=ON_GNOME)
     def Activate(self, x: "i", y: "i"):
         pass
 

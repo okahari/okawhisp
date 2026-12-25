@@ -58,6 +58,21 @@ else
   fi
 fi
 
+# Some compositors do not import these into the systemd user environment;
+# OkaWhisp needs them to choose between the X11 and the Wayland method.
+if [[ -z "${XDG_SESSION_TYPE:-}" && -n "${session_id}" ]]; then
+  XDG_SESSION_TYPE="$(loginctl show-session "${session_id}" -p Type --value 2>/dev/null | tr -d '\n')"
+fi
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-}"
+if [[ "${XDG_SESSION_TYPE}" == "wayland" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  for wl_socket in "/run/user/${USER_ID}"/wayland-*; do
+    if [[ -S "${wl_socket}" ]]; then
+      export WAYLAND_DISPLAY="${wl_socket##*/}"
+      break
+    fi
+  done
+fi
+
 export DISPLAY="${display_name}"
 export XAUTHORITY="${xauthority_path}"
 export XDG_RUNTIME_DIR="/run/user/${USER_ID}"

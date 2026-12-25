@@ -1,15 +1,13 @@
 [Unit]
 Description=OkaWhisp - System-Level Voice Input
 Documentation=https://github.com/okahari/okawhisp
-After=graphical-session.target pipewire.service ydotoold.service
-Wants=ydotoold.service
+After=graphical-session.target pipewire.service
 StartLimitBurst=3
 StartLimitIntervalSec=60s
 
 [Service]
 Type=simple
-# NOTE: This is a template for local dev.
-# The installer (install.sh) generates the actual service file with correct paths.
+# All settings come from ~/.config/okawhisp/config.toml.
 ExecStart=%h/.local/bin/okawhisp-launcher.sh
 Environment="CUDA_VISIBLE_DEVICES=0"
 
