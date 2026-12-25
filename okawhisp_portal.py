@@ -42,6 +42,7 @@ class Portal:
         self._token_file = token_file
         self._loop = asyncio.new_event_loop()
         self._bus: MessageBus | None = None
+        self._registered = False
         self._responses: dict[str, asyncio.Future] = {}
         self._dialog_lock: asyncio.Lock | None = None   # one permission dialog at a time
         self._shortcut_session: str | None = None
@@ -85,11 +86,13 @@ class Portal:
 
     async def _connect(self) -> MessageBus:
         if self._bus is not None and self._bus.connected:
+            await self._register_app()
             return self._bus
         self._dialog_lock = asyncio.Lock()
         bus = await MessageBus(bus_type=BusType.SESSION).connect()
         bus.add_message_handler(self._handle_signal)
         self._bus = bus
+        self._registered = False
         for rule in (f"type='signal',sender='{BUS_NAME}'",
                      "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',"
                      f"arg0='{BUS_NAME}'"):
@@ -99,10 +102,18 @@ class Portal:
         return bus
 
     async def _register_app(self):
-        try:   # portal >= 1.19; must come before any other portal call
+        """Tell the portal who we are. Newer versions refuse shortcuts to programs without
+        an app id; it must match an installed .desktop file and be the first portal call."""
+        if self._registered:
+            return
+        try:
             await self._call("org.freedesktop.host.portal.Registry", "Register", "sa{sv}", [APP_ID, {}])
         except PortalError as e:
-            log.debug(f"  portal: app id not registered: {e}")
+            if "ServiceUnknown" in str(e) or "NameHasNoOwner" in str(e):
+                return   # portal service not running yet: try again on the next call
+            # Portals before 1.19 have no Registry and need no app id.
+            log.info(f"  portal: app id not registered: {e}")
+        self._registered = True
 
     async def _call(self, interface, member, signature="", body=None, dest=BUS_NAME, path=OBJECT_PATH):
         reply = await asyncio.wait_for(
@@ -219,8 +230,7 @@ class Portal:
             if msg.body[1]:   # portal service stopped: its sessions are gone
                 self._session_gone(self._shortcut_session)
                 self._session_gone(self._keyboard_session)
-            if msg.body[2]:
-                self._loop.create_task(self._register_app())
+            self._registered = False
 
     def _session_gone(self, session: str | None):
         if session is None:

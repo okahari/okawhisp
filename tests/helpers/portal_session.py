@@ -3,6 +3,7 @@ xdg-desktop-portal service with a fake desktop backend."""
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -141,7 +142,11 @@ tmp = Path(tempfile.mkdtemp())
     "org.freedesktop.impl.portal.RemoteDesktop;\nUseIn=fake\n")
 (tmp / "fake-portals.conf").write_text("[preferred]\ndefault=fake\n")
 shortcuts = asyncio.run_coroutine_threadsafe(start_backend(), loop).result(5)
-env = {**os.environ, "XDG_DESKTOP_PORTAL_DIR": str(tmp), "XDG_CURRENT_DESKTOP": "fake"}
+# Newer portal versions only accept apps with an installed .desktop file.
+(tmp / "data" / "applications").mkdir(parents=True)
+desktop_file = f"{op.APP_ID}.desktop"
+shutil.copy(Path(__file__).resolve().parents[2] / desktop_file, tmp / "data" / "applications" / desktop_file)
+env = {**os.environ, "XDG_DATA_HOME": str(tmp / "data"), "XDG_DESKTOP_PORTAL_DIR": str(tmp), "XDG_CURRENT_DESKTOP": "fake"}
 service = subprocess.Popen([sys.argv[1]], env=env, stderr=subprocess.DEVNULL)
 try:
     portal = op.Portal(tmp / "token")
