@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "okawhisp"
-version = "1.1.0"
+version = "1.2.0"
 description = "Local voice typing for Linux — speak and your words appear in any window"
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,7 +16,7 @@ Homepage = "https://github.com/okahari/okawhisp"
 Issues = "https://github.com/okahari/okawhisp/issues"
 
 [tool.setuptools]
-py-modules = ["okawhisp", "okawhispctl", "okawhisp_tray"]
+py-modules = ["okawhisp", "okawhispctl", "okawhisp_tray", "okawhisp_portal"]
 
 [tool.ruff]
 line-length = 120
@@ -31,6 +31,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # dbus-fast takes D-Bus type signatures ("s", "a(ia{sv})", ...) as string annotations
 "okawhisp_tray.py" = ["F722", "F821", "UP037"]
+"tests/helpers/portal_session.py" = ["F722", "F821", "UP037"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

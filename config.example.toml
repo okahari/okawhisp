@@ -21,6 +21,12 @@ beam_size = 5         # 1 = fast, 5 = accurate
 #   Onboard:    "alsa_input.pci-0000_00_1f.3.analog-stereo"
 # prompt = "Python, FastAPI, TypeScript"  # domain hints for better accuracy
 
+[wayland]
+# method = "auto"   # auto:   kernel devices if the installer set up access to them, else desktop portals
+#                   # portal: always the desktop's portals (the desktop asks for permission; no system rule)
+#                   # kernel: always /dev/input + /dev/uinput (allows single-key hotkeys)
+# portal_shortcut = "CTRL+ALT+space"  # suggested to the desktop; change it later in the desktop's settings
+
 [vad]
 enabled        = true   # silero-vad for smart silence detection (recommended)
 threshold      = 0.5    # speech probability threshold (0.0–1.0)

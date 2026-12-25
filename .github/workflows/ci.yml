@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install the portal service (used by the portal test)
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends xdg-desktop-portal dbus
       - name: Install dev dependencies
         run: pip install -r requirements-dev.txt
       - name: Ruff

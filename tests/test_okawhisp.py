@@ -457,3 +457,43 @@ def test_vad_falls_back_to_onnx(ow, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=load))
     assert ow.load_vad_model() == "onnx-model"
+
+
+# ── Desktop portals ────────────────────────────────────────────────────────
+@pytest.mark.parametrize(("key", "expected"), [("F9", "F9"), ("pause", "Pause"), ("RIGHT_CTRL", "CTRL+ALT+space")])
+def test_portal_trigger(ow, key, expected):
+    assert ow._portal_trigger(key) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "uinput", "portal", "via_portal", "ok"),
+    [
+        ("auto", True, True, False, True),      # access already set up → keep using it
+        ("auto", False, True, True, True),
+        ("auto", False, False, False, False),
+        ("portal", True, True, True, True),
+        ("kernel", False, True, False, False),
+    ],
+)
+def test_wayland_typing_method(ow, monkeypatch, method, uinput, portal, via_portal, ok):
+    def open_uinput():
+        if not uinput:
+            raise PermissionError("/dev/uinput")
+
+    monkeypatch.setattr(ow, "WAYLAND_METHOD", method)
+    monkeypatch.setattr(ow, "_open_virtual_keyboard", open_uinput)
+    monkeypatch.setattr(ow, "_get_portal", lambda: SimpleNamespace(
+        version=lambda name: int(portal), open_keyboard=lambda: None))
+    assert (ow._setup_wayland_typing() is None) is ok
+    assert ow._typing_via_portal is via_portal
+
+
+def test_portal_failure_is_reported_as_typing_failure(ow, monkeypatch):
+    def denied(codes):
+        raise RuntimeError("denied by the user")
+
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(ecodes=SimpleNamespace(KEY_V=47)))
+    monkeypatch.setattr(ow, "_typing_via_portal", True)
+    monkeypatch.setattr(ow, "_get_portal", lambda: SimpleNamespace(press_keys=denied))
+    with pytest.raises(OSError, match="denied"):
+        ow._press_keys("KEY_V")

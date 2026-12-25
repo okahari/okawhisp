@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OkaWhisp
+Comment=Local voice typing
+Exec=systemctl --user start okawhisp.service
+Icon=audio-input-microphone
+Categories=Utility;Accessibility;
+NoDisplay=true
