@@ -23,9 +23,9 @@ Speech recognition runs **entirely on your machine** with [Whisper](https://gith
 
 ## Requirements
 
-- Linux with a **Wayland** session, **systemd** and **PipeWire or PulseAudio** (X11: use version 1.1)
+- Linux with a **Wayland** session, **systemd** and **PipeWire or PulseAudio** (still on X11? use [version 1.1](https://github.com/okahari/okawhisp/releases/tag/v1.1.0))
 - Python **3.10+**
-- Developed on Ubuntu / Pop!_OS 24.04. System packages and Python dependencies are tested automatically on Ubuntu, Debian, Fedora, Arch and openSUSE.
+- Developed on Ubuntu and Pop!_OS. Version 1.2 was tested on Ubuntu 26.04 (GNOME 50, Python 3.14) and 24.04 (GNOME 46), not yet on COSMIC. System packages and Python dependencies are tested automatically on Ubuntu, Debian, Fedora, Arch and openSUSE.
 - Optional: NVIDIA GPU with CUDA for fast, high-quality transcription. Without a GPU a small model runs on the CPU.
 - ~3–6 GB disk space (PyTorch + Whisper model)
 
@@ -53,6 +53,12 @@ The installer:
 5. installs and starts the `okawhisp` systemd user service
 
 Then press the **right Ctrl** key and start talking. If the installer uses the desktop portals, confirm the two permission dialogs first; the shortcut is then **Ctrl+Alt+Space** unless you choose another one.
+
+The portal method is new and has only been tested with a simulated desktop so far. To use the right Ctrl key with kernel input devices instead:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/okahari/okawhisp/main/install.sh | bash -s -- --kernel-input
+```
 
 Running the installer again updates OkaWhisp and keeps your config.
 
