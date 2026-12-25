@@ -1023,7 +1023,7 @@ def _is_wayland() -> bool:
 # [wayland] method: "auto" uses kernel devices if the user has access to them
 # (udev rule of the installer), otherwise the desktop's portals.
 EXIT_NO_WAYLAND = 78         # RestartPreventExitStatus in okawhisp.service
-WAYLAND_METHOD = "auto"        # auto | portal | kernel
+WAYLAND_METHOD = "kernel"      # kernel | portal
 PORTAL_SHORTCUT = None         # preferred shortcut for the portal, e.g. "CTRL+ALT+space"
 PORTAL_TOKEN_FILE = Path.home() / ".local" / "share" / "okawhisp" / "portal_token"
 _typing_via_portal = False
@@ -1045,18 +1045,15 @@ def _get_portal():
 def _setup_wayland_typing() -> str | None:
     """Choose how keys are pressed on Wayland. Returns the problem if there is no way."""
     global _typing_via_portal
-    problem = "desktop has no RemoteDesktop portal"
     if WAYLAND_METHOD != "portal":
         try:
             _open_virtual_keyboard()
             return None
         except (OSError, ImportError) as e:
-            problem = f"no access to /dev/uinput ({e})"
-            if WAYLAND_METHOD == "kernel":
-                return problem
+            return f"no access to /dev/uinput ({e})"
     portal = _get_portal()
     if portal is None or not portal.version("org.freedesktop.portal.RemoteDesktop"):
-        return problem
+        return "desktop has no RemoteDesktop portal"
     _typing_via_portal = True
 
     def ask_permission():
@@ -2756,10 +2753,11 @@ def main():
         log.info(f"  Config: device override = {INPUT_DEVICE}")
 
     wayland_cfg = cfg.get("wayland", {})
-    WAYLAND_METHOD = str(wayland_cfg.get("method", "auto")).lower()
-    if WAYLAND_METHOD not in ("auto", "portal", "kernel"):
-        log.warning(f"  Config: unknown wayland method {WAYLAND_METHOD!r} — using auto")
-        WAYLAND_METHOD = "auto"
+    WAYLAND_METHOD = str(wayland_cfg.get("method", "kernel")).lower()
+    if WAYLAND_METHOD not in ("portal", "kernel"):
+        if WAYLAND_METHOD != "auto":   # 1.2.0 default
+            log.warning(f"  Config: unknown wayland method {WAYLAND_METHOD!r} — using kernel")
+        WAYLAND_METHOD = "kernel"
     PORTAL_SHORTCUT = wayland_cfg.get("portal_shortcut")
 
     # Config values as defaults (CLI overrides these)
@@ -3068,10 +3066,7 @@ Config file: ~/.config/okawhisp/config.toml
     # This ensures the watch loop gets a clean parec process.
     _start_watch_thread()
 
-    # Kernel devices if accessible, else the desktop portal.
-    started = WAYLAND_METHOD != "portal" and listen_evdev_hotkey(args.key)
-    if not started and WAYLAND_METHOD != "kernel":
-        started = listen_portal_hotkey(args.key)
+    started = (listen_portal_hotkey if WAYLAND_METHOD == "portal" else listen_evdev_hotkey)(args.key)
     if not started:
         # E.g. the first start on Wayland after an installation on X11.
         log.error("  ❌ No way to detect the hotkey — run the installer again")

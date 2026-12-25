@@ -518,10 +518,9 @@ def test_portal_trigger(ow, key, expected):
 @pytest.mark.parametrize(
     ("method", "uinput", "portal", "via_portal", "ok"),
     [
-        ("auto", True, True, False, True),      # access already set up → keep using it
-        ("auto", False, True, True, True),
-        ("auto", False, False, False, False),
+        ("kernel", True, True, False, True),
         ("portal", True, True, True, True),
+        ("portal", True, False, False, False),
         ("kernel", False, True, False, False),
     ],
 )

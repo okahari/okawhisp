@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "okawhisp"
-version = "1.2.0"
+version = "1.2.1"
 description = "Local voice typing for Linux — speak and your words appear in any window"
 readme = "README.md"
 license = { text = "MIT" }
