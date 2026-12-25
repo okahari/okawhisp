@@ -4,7 +4,6 @@
 # Install / update:  curl -fsSL https://raw.githubusercontent.com/okahari/okawhisp/main/install.sh | bash
 # From a checkout:   bash install.sh              (installs the files of that checkout)
 # Uninstall:         bash install.sh --uninstall  (or: curl … | bash -s -- --uninstall)
-# Single-key hotkey: bash install.sh --kernel-input  (Wayland: use /dev/input instead of the desktop portals)
 # Packages only:     bash install.sh --deps-only  (used by CI to test distributions)
 #
 # Python dependencies go into a private virtual environment
@@ -44,13 +43,12 @@ echo "  ────────────────────────
 echo ""
 
 ACTION="install"
-KERNEL_INPUT=0
 case "${1:-}" in
     "")          ;;
     --uninstall) ACTION="uninstall" ;;
     --deps-only) ACTION="deps" ;;
-    --kernel-input) KERNEL_INPUT=1 ;;
-    *)           err "Unknown option: $1 (known: --uninstall, --kernel-input, --deps-only)" ;;
+    --kernel-input) ;;   # the default since 1.2.1
+    *)           err "Unknown option: $1 (known: --uninstall, --deps-only)" ;;
 esac
 
 [ "$(uname -s)" = "Linux" ] || err "Unsupported OS: $(uname -s). okawhisp supports Linux only."
@@ -179,20 +177,15 @@ ok "System dependencies OK ($("$PYTHON" --version), $PYTHON)"
 
 # Wayland: a normal program can neither see global key presses nor type into
 # other windows. Two ways:
-#  - Desktop portals (standard): the desktop asks the user for permission.
-#    Needs GlobalShortcuts + RemoteDesktop, e.g. GNOME 48+.
-#  - Kernel devices: /dev/input and /dev/uinput, opened to the logged-in user by
-#    a udev rule (uaccess: applies at once, without a new login). Works on every
-#    desktop and allows single-key hotkeys, but for all programs of the user.
-has_portal() {
-    busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
-        "org.freedesktop.portal.$1" version &>/dev/null
-}
+#  - Kernel devices (default): /dev/input and /dev/uinput, opened to the logged-in
+#    user by a udev rule (uaccess: applies at once, without a new login). Works on
+#    every desktop and allows single-key hotkeys, but for all programs of the user.
+#  - Desktop portals (method = "portal" in the config): the desktop asks the user
+#    for permission. Needs GlobalShortcuts + RemoteDesktop, e.g. GNOME 48+.
 USE_PORTALS=0
-if [ "$ACTION" = "install" ] && [ "$KERNEL_INPUT" -eq 0 ] && [ ! -f "$UDEV_RULE" ] \
-    && has_portal GlobalShortcuts && has_portal RemoteDesktop; then
-    USE_PORTALS=1
-    ok "Using the desktop portals for shortcut and typing (no system rule needed)"
+if grep -qE '^\s*method\s*=\s*"portal"' "$CONFIG_FILE" 2>/dev/null; then USE_PORTALS=1; fi
+if [ "$ACTION" = "install" ] && [ "$USE_PORTALS" -eq 1 ]; then
+    ok "Using the desktop portals as configured (no system rule needed)"
 elif [ "$ACTION" = "install" ]; then
     RULES='SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"'
@@ -423,7 +416,6 @@ else
     if [ "$READY" -eq 1 ]; then
         if [ "$USE_PORTALS" -eq 1 ]; then
             ok "Service ready! Your desktop now asks for permission: confirm the shortcut and the remote control request."
-            echo "    Prefer a single key such as right Ctrl? Run: bash install.sh --kernel-input"
         else
             ok "Service ready! Press ${HOTKEY} to record."
         fi

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1
+
+### Changed
+- **Right Ctrl with kernel input devices is the default on every desktop**, also for new installations on GNOME 48+. The desktop portals are now opt-in and experimental: `method = "portal"` in `[wayland]`.
+- If 1.2.0 set up the portals for you, run the installer again: it adds the keyboard access rule, and the hotkey is then right Ctrl instead of Ctrl+Alt+Space.
+- `method = "auto"` now means `kernel`; `install.sh --kernel-input` is no longer needed.
+
 ## 1.2.0
 
 ### Removed

@@ -22,9 +22,8 @@ beam_size = 5         # 1 = fast, 5 = accurate
 # prompt = "Python, FastAPI, TypeScript"  # domain hints for better accuracy
 
 [wayland]
-# method = "auto"   # auto:   kernel devices if the installer set up access to them, else desktop portals
-#                   # portal: always the desktop's portals (the desktop asks for permission; no system rule)
-#                   # kernel: always /dev/input + /dev/uinput (allows single-key hotkeys)
+# method = "kernel" # kernel: /dev/input + /dev/uinput (allows single-key hotkeys)
+#                   # portal: the desktop's portals (experimental; the desktop asks for permission)
 # portal_shortcut = "CTRL+ALT+space"  # suggested to the desktop; change it later in the desktop's settings
 
 [vad]

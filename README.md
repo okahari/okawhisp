@@ -12,7 +12,7 @@ Speech recognition runs **entirely on your machine** with [Whisper](https://gith
 ## Features
 
 - **Global hotkey** (right Ctrl by default; Pause, F1–F12, Scroll Lock, AltGr configurable) — works in any window
-- **Made for Wayland** — via the standard desktop portals or kernel input devices
+- **Made for Wayland** — works on every desktop, no X11 needed
 - **Push-to-talk or toggle** — hold the key while speaking, or tap to start and stop
 - **Automatic stop** when you stop talking (voice activity detection with [silero-vad](https://github.com/snakers4/silero-vad))
 - **GPU-accelerated** (CUDA) — and if the GPU runs out of memory (e.g. while gaming), short recordings are transcribed on the CPU instead
@@ -47,18 +47,12 @@ bash install.sh
 The installer:
 
 1. installs missing system packages (`pulseaudio-utils`, `wl-clipboard`, `python3-venv`, `python3-dev`, `gcc`) — asks for `sudo`
-2. uses the desktop portals if available, otherwise adds a udev rule for keyboard access (see [Privacy & permissions](#privacy--permissions)) — asks for `sudo`
+2. adds a udev rule for keyboard access (see [Privacy & permissions](#privacy--permissions)) — asks for `sudo`
 3. creates a **private virtual environment** in `~/.local/share/okawhisp/venv` and installs the Python dependencies there (your system Python stays untouched)
 4. creates a config that fits your hardware and system language, and downloads that Whisper model once
 5. installs and starts the `okawhisp` systemd user service
 
-Then press the **right Ctrl** key and start talking. If the installer uses the desktop portals, confirm the two permission dialogs first; the shortcut is then **Ctrl+Alt+Space** unless you choose another one.
-
-The portal method is new and has only been tested with a simulated desktop so far. To use the right Ctrl key with kernel input devices instead:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/okahari/okawhisp/main/install.sh | bash -s -- --kernel-input
-```
+Then press the **right Ctrl** key and start talking.
 
 Running the installer again updates OkaWhisp and keeps your config.
 
@@ -143,8 +137,8 @@ OkaWhisp is designed to keep your voice on your machine. Because it listens to t
 
 - **Fully offline after installation.** Audio is transcribed locally. The model is loaded from the local cache; the network is only used once to download it (and by the installer). Nothing is uploaded — unless you explicitly configure the optional `api` engine to use a remote transcription service.
 - **Microphone:** in normal use the microphone is read only while you are dictating. If you enable **watch mode**, the microphone stays open and speech is transcribed continuously so that voice commands can be detected. Transcripts are written to the local log file.
-- **Keyboard access, desktop portals:** the desktop detects the shortcut and presses the paste keys for OkaWhisp after you allowed it. OkaWhisp never sees other keys. Used for new installations where the desktop has the `GlobalShortcuts` and `RemoteDesktop` portals. To switch an existing installation: set `method = "portal"` in `[wayland]`, delete the udev rule below and restart the service.
-- **Keyboard access, kernel devices:** to see the hotkey, OkaWhisp reads keyboard events from `/dev/input`. The installer grants the logged-in user access to keyboard devices and to `/dev/uinput` (for typing) via the udev rule `/etc/udev/rules.d/70-okawhisp-input.rules` (`TAG+="uaccess"`). OkaWhisp only reacts to the configured hotkey and does not record other keys — but be aware that this rule allows any program running as your user to read and simulate keyboard input. The uninstaller removes it.
+- **Keyboard access:** to see the hotkey, OkaWhisp reads keyboard events from `/dev/input`. The installer grants the logged-in user access to keyboard devices and to `/dev/uinput` (for typing) via the udev rule `/etc/udev/rules.d/70-okawhisp-input.rules` (`TAG+="uaccess"`). OkaWhisp only reacts to the configured hotkey and does not record other keys — but be aware that this rule allows any program running as your user to read and simulate keyboard input. The uninstaller removes it.
+- **Desktop portals instead (experimental):** with `method = "portal"` in `[wayland]` the desktop detects the shortcut and presses the paste keys for OkaWhisp after you allowed it. OkaWhisp then never sees other keys, but a single key such as right Ctrl is not possible; the suggestion is Ctrl+Alt+Space. Needs the `GlobalShortcuts` and `RemoteDesktop` portals (e.g. GNOME 48+). To switch: change the config, delete the udev rule above and restart the service. So far only tested with a simulated desktop.
 - **Typing:** text is inserted via the clipboard and simulated paste keys (Ctrl+Shift+V). The clipboard is used briefly for pasting and then restored.
 - **Logs:** `~/.local/share/okawhisp/okawhisp.log` (rotating, max. 4 × 2 MB) contains timing information and the transcribed text. Delete it at any time.
 
@@ -155,7 +149,7 @@ OkaWhisp is designed to keep your voice on your machine. Because it listens to t
 | No audio input | `pactl list sources short` — is the mic listed and not muted? |
 | No start/stop sound | `grep "Sound\[" ~/.local/share/okawhisp/okawhisp.log \| tail` — shows output device, mute state and volume for every sound |
 | Text not typed | `journalctl --user -u okawhisp \| grep -i typing` — needs wl-clipboard and write access to `/dev/uinput`; re-run the installer |
-| Portal dialog was denied or closed | `systemctl --user restart okawhisp` asks again |
+| Portal dialog was denied or closed (`method = "portal"`) | `systemctl --user restart okawhisp` asks again |
 | Hotkey not detected | `ls /etc/udev/rules.d/70-okawhisp-input.rules` — if missing, re-run the installer |
 | "CUDA out of memory" | Another program (often a game) uses the GPU. Short recordings fall back to the CPU automatically. |
 | Installer says the NVIDIA driver is not working | `nvidia-smi` must work. With Secure Boot (`mokutil --sb-state`) unsigned driver modules are blocked: enroll the key, or use your distribution's signed driver. Then run the installer again. |
