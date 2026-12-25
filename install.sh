@@ -4,6 +4,7 @@
 # Install / update:  curl -fsSL https://raw.githubusercontent.com/okahari/okawhisp/main/install.sh | bash
 # From a checkout:   bash install.sh              (installs the files of that checkout)
 # Uninstall:         bash install.sh --uninstall  (or: curl … | bash -s -- --uninstall)
+# Single-key hotkey: bash install.sh --kernel-input  (Wayland: use /dev/input instead of the desktop portals)
 # Packages only:     bash install.sh --deps-only  (used by CI to test distributions)
 #
 # Python dependencies go into a private virtual environment
@@ -20,6 +21,7 @@ SERVICE_DIR="$HOME/.config/systemd/user"
 SCRIPT="$INSTALL_DIR/okawhisp.py"
 VENV_DIR="$INSTALL_DIR/venv"
 VENV_PY="$VENV_DIR/bin/python"
+DESKTOP_FILE="$HOME/.local/share/applications/io.github.okahari.okawhisp.desktop"
 UDEV_RULE="/etc/udev/rules.d/70-okawhisp-input.rules"
 
 # Run from a checkout → install that checkout, not whatever is on GitHub.
@@ -42,11 +44,13 @@ echo "  ────────────────────────
 echo ""
 
 ACTION="install"
+KERNEL_INPUT=0
 case "${1:-}" in
     "")          ;;
     --uninstall) ACTION="uninstall" ;;
     --deps-only) ACTION="deps" ;;
-    *)           err "Unknown option: $1 (known: --uninstall, --deps-only)" ;;
+    --kernel-input) KERNEL_INPUT=1 ;;
+    *)           err "Unknown option: $1 (known: --uninstall, --kernel-input, --deps-only)" ;;
 esac
 
 [ "$(uname -s)" = "Linux" ] || err "Unsupported OS: $(uname -s). okawhisp supports Linux only."
@@ -77,7 +81,7 @@ if [ "$ACTION" = "uninstall" ]; then
         systemctl --user daemon-reload 2>/dev/null || true
     fi
     rm -rf "$INSTALL_DIR"
-    rm -f "$BIN_DIR/okawhisp" "$BIN_DIR/okawhispctl" "$BIN_DIR/okawhisp-launcher.sh"
+    rm -f "$DESKTOP_FILE" "$BIN_DIR/okawhisp" "$BIN_DIR/okawhispctl" "$BIN_DIR/okawhisp-launcher.sh"
     ok "Removed service, program files and virtual environment"
     if [ -f "$UDEV_RULE" ]; then
         info "Removing keyboard access rule (needs sudo)..."
@@ -92,6 +96,10 @@ if [ "$ACTION" = "uninstall" ]; then
 fi
 
 # ── 1. System dependencies ───────────────────────────────────────────────────
+if [ "$ACTION" = "install" ] && [ "${XDG_SESSION_TYPE:-}" = "x11" ]; then
+    err "This is an X11 session. OkaWhisp needs Wayland (X11 was supported up to version 1.1).
+  Log out, choose a Wayland session on the login screen and run the installer again."
+fi
 info "Checking system dependencies..."
 
 # A usable Python: the distribution's own one first. A conda/pyenv python3 that
@@ -112,7 +120,7 @@ find_python() {
 # Prints everything that is still missing, one per line.
 missing_deps() {
     local cmd
-    for cmd in curl xdotool pactl parec paplay; do
+    for cmd in curl pactl parec paplay wl-copy; do
         command -v "$cmd" &>/dev/null || echo "$cmd"
     done
     if ! find_python; then
@@ -128,20 +136,13 @@ sys.exit(not os.path.exists(os.path.join(sysconfig.get_path("include"), "Python.
             || echo "Python headers (python3-dev)"
     fi
 }
-missing_optional() {
-    command -v wl-copy &>/dev/null || echo "wl-clipboard"   # typing + tray copy on Wayland
-    command -v xclip &>/dev/null || command -v xsel &>/dev/null || echo "xclip"  # tray copy on X11
-}
-
-# pkg_install <required|optional> <package...>
 pkg_install() {
-    local kind="$1"; shift
     case "$PKG" in
         apt)    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
         dnf)    "${SUDO[@]}" dnf install -y "$@" ;;
         pacman) "${SUDO[@]}" pacman -S --needed --noconfirm "$@" ;;
         zypper) "${SUDO[@]}" zypper --non-interactive install "$@" ;;
-    esac || { [ "$kind" = "required" ] && warn "Package installation reported an error (see above)."; return 0; }
+    esac || warn "Package installation reported an error (see above)."
 }
 
 PKG=""
@@ -149,27 +150,22 @@ for c in apt-get dnf pacman zypper; do
     command -v "$c" &>/dev/null && { PKG="${c%-get}"; break; }
 done
 case "$PKG" in
-    apt)    REQUIRED=(xdotool pulseaudio-utils python3 python3-venv python3-dev gcc) ;;
-    dnf)    REQUIRED=(xdotool pulseaudio-utils python3 python3-devel gcc) ;;
-    pacman) REQUIRED=(xdotool libpulse python gcc) ;;
-    zypper) REQUIRED=(xdotool pulseaudio-utils python3 python3-devel gcc) ;;
+    apt)    REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-venv python3-dev gcc) ;;
+    dnf)    REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-devel gcc) ;;
+    pacman) REQUIRED=(libpulse wl-clipboard python gcc) ;;
+    zypper) REQUIRED=(pulseaudio-utils wl-clipboard python3 python3-devel gcc) ;;
     *)      REQUIRED=() ;;
 esac
 
 MISSING="$(missing_deps)"
-OPTIONAL="$(missing_optional)"
-if [ -n "$MISSING$OPTIONAL" ]; then
-    info "Missing: $(echo "$MISSING" "$OPTIONAL" | xargs)"
+if [ -n "$MISSING" ]; then
+    info "Missing: $(echo "$MISSING" | xargs)"
     if [ -n "$PKG" ]; then
         if [ "$PKG" = "apt" ]; then
             "${SUDO[@]}" apt-get update -qq || warn "apt-get update failed — trying with the existing package lists."
         fi
-        if [ -n "$MISSING" ]; then
-            command -v curl &>/dev/null || REQUIRED+=(curl)
-            pkg_install required "${REQUIRED[@]}"
-        fi
-        # One by one: a package that a distribution does not have must not block the others.
-        for p in $OPTIONAL; do pkg_install optional "$p"; done
+        command -v curl &>/dev/null || REQUIRED+=(curl)
+        pkg_install "${REQUIRED[@]}"
     fi
     MISSING="$(missing_deps)"
     if [ -n "$MISSING" ]; then
@@ -177,18 +173,27 @@ if [ -n "$MISSING$OPTIONAL" ]; then
         [ "$PKG" = "pacman" ] && warn "If packages were not found, update first: sudo pacman -Syu"
         err "Still missing (see list above). Install it with your package manager and run the installer again."
     fi
-    OPTIONAL="$(missing_optional)"
-    [ -z "$OPTIONAL" ] || warn "Optional tools not installed: $(echo "$OPTIONAL" | xargs) (clipboard functions)"
 fi
 find_python
 ok "System dependencies OK ($("$PYTHON" --version), $PYTHON)"
 
 # Wayland: a normal program can neither see global key presses nor type into
-# other windows. OkaWhisp reads /dev/input and creates a virtual keyboard via
-# /dev/uinput; a uaccess udev tag grants both to the logged-in user — at once,
-# without a new login (unlike group membership). X11 needs none of this.
-SESSION_TYPE="${XDG_SESSION_TYPE:-}"
-if [ "$ACTION" = "install" ] && [ "$SESSION_TYPE" != "x11" ]; then
+# other windows. Two ways:
+#  - Desktop portals (standard): the desktop asks the user for permission.
+#    Needs GlobalShortcuts + RemoteDesktop, e.g. GNOME 48+.
+#  - Kernel devices: /dev/input and /dev/uinput, opened to the logged-in user by
+#    a udev rule (uaccess: applies at once, without a new login). Works on every
+#    desktop and allows single-key hotkeys, but for all programs of the user.
+has_portal() {
+    busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
+        "org.freedesktop.portal.$1" version &>/dev/null
+}
+USE_PORTALS=0
+if [ "$ACTION" = "install" ] && [ "$KERNEL_INPUT" -eq 0 ] && [ ! -f "$UDEV_RULE" ] \
+    && has_portal GlobalShortcuts && has_portal RemoteDesktop; then
+    USE_PORTALS=1
+    ok "Using the desktop portals for shortcut and typing (no system rule needed)"
+elif [ "$ACTION" = "install" ]; then
     RULES='SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"'
     if [ "$(cat "$UDEV_RULE" 2>/dev/null || true)" != "$RULES" ]; then
@@ -210,7 +215,7 @@ if [ "$ACTION" = "deps" ]; then
     TEST_VENV="$(mktemp -d)"
     trap 'rm -rf "$TEST_VENV"' EXIT
     "$PYTHON" -m venv "$TEST_VENV/venv"
-    "$TEST_VENV/venv/bin/python" -m pip install --quiet evdev pynput numpy dbus-fast
+    "$TEST_VENV/venv/bin/python" -m pip install --quiet evdev numpy dbus-fast
     "$TEST_VENV/venv/bin/python" -c 'import evdev, numpy, dbus_fast'
     ok "Dependencies work on this system"
     exit 0
@@ -231,13 +236,15 @@ ok "Virtual environment ready ($VENV_DIR)"
 # ── 3. Program files ─────────────────────────────────────────────────────────
 info "Installing okawhisp from ${SRC_DIR:-$REPO}..."
 mkdir -p "$INSTALL_DIR/sounds" "$BIN_DIR"
-for f in okawhisp.py okawhispctl.py okawhisp_tray.py requirements.txt sounds/start.mp3 sounds/stop.mp3; do
+for f in okawhisp.py okawhispctl.py okawhisp_tray.py okawhisp_portal.py requirements.txt sounds/start.mp3 sounds/stop.mp3; do
     fetch "$f" "$INSTALL_DIR/$f"
 done
 fetch okawhisp-launcher.sh "$BIN_DIR/okawhisp-launcher.sh"
 chmod +x "$SCRIPT" "$INSTALL_DIR/okawhispctl.py" "$BIN_DIR/okawhisp-launcher.sh"
 ln -sf "$INSTALL_DIR/okawhispctl.py" "$BIN_DIR/okawhisp"
 ln -sf "$INSTALL_DIR/okawhispctl.py" "$BIN_DIR/okawhispctl"  # name used by voice command triggers
+mkdir -p "$(dirname "$DESKTOP_FILE")"
+fetch io.github.okahari.okawhisp.desktop "$DESKTOP_FILE"  # identifies the app to the portals
 ok "Program files installed to $INSTALL_DIR"
 
 # ── 3b. GPU and default config ───────────────────────────────────────────────
@@ -414,7 +421,12 @@ else
     fi
 
     if [ "$READY" -eq 1 ]; then
-        ok "Service ready! Press ${HOTKEY} to record."
+        if [ "$USE_PORTALS" -eq 1 ]; then
+            ok "Service ready! Your desktop now asks for permission: confirm the shortcut and the remote control request."
+            echo "    Prefer a single key such as right Ctrl? Run: bash install.sh --kernel-input"
+        else
+            ok "Service ready! Press ${HOTKEY} to record."
+        fi
     elif ! systemctl --user is-active --quiet okawhisp.service 2>/dev/null; then
         warn "Service stopped. Check: journalctl --user -u okawhisp -f"
     else

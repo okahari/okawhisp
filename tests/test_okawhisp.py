@@ -1,4 +1,6 @@
+import os
 import sys
+import threading
 import time
 import wave
 from types import SimpleNamespace
@@ -355,48 +357,96 @@ def test_action_finds_commands_in_local_bin(ow, monkeypatch, tmp_path):
     assert ow._run_action_trigger({"name": "x", "command": "okawhispctl"}, "hi") == (True, "ok")
 
 
-# ── Right Ctrl hotkey (X11 listener, pynput stubbed) ───────────────────────
+# ── Hotkey from kernel devices (evdev stubbed) ─────────────────────────────
+KEYS = {"KEY_A": 30, "KEY_C": 46, "KEY_LEFTCTRL": 29, "KEY_RIGHTCTRL": 97, "KEY_RIGHTALT": 100, "KEY_PAUSE": 119,
+        "KEY_SCROLLLOCK": 70, "EV_KEY": 1, **{f"KEY_F{i}": 200 + i for i in range(1, 13)}}
+
+
+class FakeKeyboard:
+    def __init__(self, name="Keyboard"):
+        self.name, self.queue, self.unplugged = name, [], False
+        self.r, self.w = os.pipe()
+
+    def fileno(self):
+        return self.r
+
+    def capabilities(self):
+        return {1: [KEYS["KEY_A"]]}
+
+    def send(self, code, value):
+        self.queue.append(SimpleNamespace(type=1, code=KEYS[code], value=value))
+        os.write(self.w, b"x")
+
+    def unplug(self):
+        self.unplugged = True
+        os.write(self.w, b"x")
+
+    def read(self):
+        os.read(self.r, 100)
+        if self.unplugged:
+            raise OSError("No such device")
+        events, self.queue = self.queue, []
+        return events
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def hotkey(ow, monkeypatch):
+    """Runs the listener with fake devices; yields (devices, recorded modes)."""
+    devices, calls = {"/dev/input/event1": FakeKeyboard()}, []
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(
+        ecodes=SimpleNamespace(**KEYS), list_devices=lambda: list(devices), InputDevice=lambda path: devices[path]))
+    monkeypatch.setattr(ow, "do_voice_input", lambda ptt_mode=False, **kw: calls.append(ptt_mode))
+    monkeypatch.setattr(ow, "play_sound", lambda *a, **kw: None)
+    monkeypatch.setattr(ow, "RESCAN_S", 0.05)
+    ow._recording_ready_event.set()
+    ow._recording_stopped_event.set()
+    thread = threading.Thread(target=ow.listen_evdev_hotkey, args=("RIGHT_CTRL",))
+    thread.start()
+    time.sleep(0.1)
+    yield devices, calls
+    ow.should_exit = True
+    thread.join(2)
+    assert not thread.is_alive()
+
+
 @pytest.mark.parametrize(
     ("events", "expected"),
     [
-        (["+ctrl_r", "-ctrl_r"], [False]),              # tap → toggle recording
-        (["+ctrl_r", "+c", "-c", "-ctrl_r"], []),       # Ctrl+C → no recording
-        (["+ctrl_l", "-ctrl_l"], []),                   # left Ctrl → nothing
-        (["+ctrl_r", "wait", "-ctrl_r"], [True]),       # hold → push-to-talk
+        ([("KEY_RIGHTCTRL", 1), ("KEY_RIGHTCTRL", 0)], [False]),                                 # tap → toggle
+        ([("KEY_RIGHTCTRL", 1), ("KEY_C", 1), ("KEY_C", 0), ("KEY_RIGHTCTRL", 0)], []),          # Ctrl+C
+        ([("KEY_LEFTCTRL", 1), ("KEY_LEFTCTRL", 0)], []),
+        ([("KEY_RIGHTCTRL", 1), None, ("KEY_RIGHTCTRL", 2), ("KEY_RIGHTCTRL", 0)], [True]),      # hold → PTT
     ],
 )
-def test_right_ctrl_hotkey(ow, monkeypatch, events, expected):
-    calls = []
-    monkeypatch.setattr(ow, "do_voice_input", lambda ptt_mode=False, **kw: calls.append(ptt_mode))
-    monkeypatch.setattr(ow, "play_sound", lambda *a, **kw: None)
-    ow._recording_ready_event.set()
-    ow._recording_stopped_event.set()
-
-    class Listener:
-        def __init__(self, on_press, on_release):
-            self.handlers = {"+": on_press, "-": on_release}
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def join(self):
-            for ev in events:
-                if ev == "wait":
-                    time.sleep(0.5)
-                else:
-                    self.handlers[ev[0]](ev[1:])
-            time.sleep(0.4)  # let the delayed push-to-talk check run
-            ow.should_exit = True
-
-    keys = {f"f{i}": f"f{i}" for i in range(1, 13)}
-    key_ns = SimpleNamespace(ctrl_r="ctrl_r", alt_gr="alt_gr", **keys)
-    keyboard = SimpleNamespace(Key=key_ns, Listener=Listener)
-    monkeypatch.setitem(sys.modules, "pynput", SimpleNamespace(keyboard=keyboard))
-    ow.listen_keyboard_hotkey("RIGHT_CTRL")
+def test_right_ctrl_hotkey(hotkey, events, expected):
+    devices, calls = hotkey
+    for event in events:
+        if event is None:
+            time.sleep(0.5)
+        else:
+            devices["/dev/input/event1"].send(*event)
+    time.sleep(0.4)
     assert calls == expected
+
+
+def test_keyboard_connected_later_and_removed(hotkey):
+    devices, calls = hotkey
+    devices["/dev/input/event9"] = FakeKeyboard("USB")
+    time.sleep(0.3)
+    devices.pop("/dev/input/event1").unplug()
+    time.sleep(0.2)
+    devices["/dev/input/event9"].send("KEY_RIGHTCTRL", 1)
+    devices["/dev/input/event9"].send("KEY_RIGHTCTRL", 0)
+    time.sleep(0.2)
+    assert calls == [False]
+
+
+def test_no_accessible_keyboard(ow, monkeypatch):
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(ecodes=SimpleNamespace(**KEYS), list_devices=list))
+    assert ow.listen_evdev_hotkey("RIGHT_CTRL") is False
 
 
 @pytest.mark.parametrize(("watch", "expected"), [(False, ["close", "open"]), (True, ["open"])])
@@ -457,6 +507,46 @@ def test_vad_falls_back_to_onnx(ow, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=load))
     assert ow.load_vad_model() == "onnx-model"
+
+
+# ── Desktop portals ────────────────────────────────────────────────────────
+@pytest.mark.parametrize(("key", "expected"), [("F9", "F9"), ("pause", "Pause"), ("RIGHT_CTRL", "CTRL+ALT+space")])
+def test_portal_trigger(ow, key, expected):
+    assert ow._portal_trigger(key) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "uinput", "portal", "via_portal", "ok"),
+    [
+        ("auto", True, True, False, True),      # access already set up → keep using it
+        ("auto", False, True, True, True),
+        ("auto", False, False, False, False),
+        ("portal", True, True, True, True),
+        ("kernel", False, True, False, False),
+    ],
+)
+def test_wayland_typing_method(ow, monkeypatch, method, uinput, portal, via_portal, ok):
+    def open_uinput():
+        if not uinput:
+            raise PermissionError("/dev/uinput")
+
+    monkeypatch.setattr(ow, "WAYLAND_METHOD", method)
+    monkeypatch.setattr(ow, "_open_virtual_keyboard", open_uinput)
+    monkeypatch.setattr(ow, "_get_portal", lambda: SimpleNamespace(
+        version=lambda name: int(portal), open_keyboard=lambda: None))
+    assert (ow._setup_wayland_typing() is None) is ok
+    assert ow._typing_via_portal is via_portal
+
+
+def test_portal_failure_is_reported_as_typing_failure(ow, monkeypatch):
+    def denied(codes):
+        raise RuntimeError("denied by the user")
+
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(ecodes=SimpleNamespace(KEY_V=47)))
+    monkeypatch.setattr(ow, "_typing_via_portal", True)
+    monkeypatch.setattr(ow, "_get_portal", lambda: SimpleNamespace(press_keys=denied))
+    with pytest.raises(OSError, match="denied"):
+        ow._press_keys("KEY_V")
 
 
 def test_missing_uinput_access_is_an_oserror(ow, monkeypatch):

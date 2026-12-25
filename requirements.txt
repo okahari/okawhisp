@@ -6,8 +6,7 @@ numpy
 # Manual setup: pip install torch --index-url https://download.pytorch.org/whl/cu126
 faster-whisper>=1.0
 silero-vad>=6.0
-pynput                # X11 hotkey listener
-evdev                 # Wayland hotkey listener (/dev/input)
+evdev                 # hotkey (/dev/input) and virtual keyboard (/dev/uinput)
 huggingface_hub
 dbus-fast             # tray icon (StatusNotifierItem over D-Bus)
 tomli; python_version < "3.11"

@@ -928,40 +928,15 @@ def notify(title, message, urgency="normal"):
 
 
 def copy_to_clipboard(text: str) -> bool:
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        cmd = ["wl-copy"]
-    elif shutil.which("xclip"):
-        cmd = ["xclip", "-selection", "clipboard"]
-    elif shutil.which("xsel"):
-        cmd = ["xsel", "--clipboard", "--input"]
-    else:
-        return False
     try:
-        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
+        subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=True, timeout=5)
         return True
     except Exception as e:
         log.warning(f"  Clipboard copy failed: {e}")
         return False
 
 
-def _active_window_name() -> str | None:
-    """Title of the focused window — X11 only.
-
-    Wayland compositors (COSMIC, GNOME, KDE) do not expose the focused window
-    to other programs; xdotool would only see XWayland windows and could name
-    the wrong one, so nothing is returned there.
-    """
-    if os.environ.get("XDG_SESSION_TYPE") != "x11" or not shutil.which("xdotool"):
-        return None
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
-                           capture_output=True, text=True, timeout=2)
-        return (r.stdout.strip() or None) if r.returncode == 0 else None
-    except Exception:
-        return None
-
-
-def notify_transcript(text: str, title: str = "💚 Transcription done", window: str | None = None):
+def notify_transcript(text: str, title: str = "💚 Transcription done"):
     """Show the full transcript for TRANSCRIPT_NOTIFY_S seconds.
 
     Title emoji: COSMIC draws ✅ and 🟢 as grey outlines (font fallback picks
@@ -975,8 +950,6 @@ def notify_transcript(text: str, title: str = "💚 Transcription done", window:
     global _last_transcript_notification
     if TRANSCRIPT_NOTIFY_S <= 0:
         return
-    if window:
-        title = f"{title} → {window}"
     if not shutil.which("gdbus"):
         notify(title, text)
         return
@@ -1044,7 +1017,57 @@ def _gpu_memory_summary() -> str:
 
 
 def _is_wayland() -> bool:
-    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+# [wayland] method: "auto" uses kernel devices if the user has access to them
+# (udev rule of the installer), otherwise the desktop's portals.
+EXIT_NO_WAYLAND = 78         # RestartPreventExitStatus in okawhisp.service
+WAYLAND_METHOD = "auto"        # auto | portal | kernel
+PORTAL_SHORTCUT = None         # preferred shortcut for the portal, e.g. "CTRL+ALT+space"
+PORTAL_TOKEN_FILE = Path.home() / ".local" / "share" / "okawhisp" / "portal_token"
+_typing_via_portal = False
+_portal = None
+
+
+def _get_portal():
+    global _portal
+    if _portal is None:
+        try:
+            from okawhisp_portal import Portal
+        except ImportError as e:
+            log.warning(f"  Desktop portals not usable: {e}")
+            return None
+        _portal = Portal(PORTAL_TOKEN_FILE)
+    return _portal
+
+
+def _setup_wayland_typing() -> str | None:
+    """Choose how keys are pressed on Wayland. Returns the problem if there is no way."""
+    global _typing_via_portal
+    problem = "desktop has no RemoteDesktop portal"
+    if WAYLAND_METHOD != "portal":
+        try:
+            _open_virtual_keyboard()
+            return None
+        except (OSError, ImportError) as e:
+            problem = f"no access to /dev/uinput ({e})"
+            if WAYLAND_METHOD == "kernel":
+                return problem
+    portal = _get_portal()
+    if portal is None or not portal.version("org.freedesktop.portal.RemoteDesktop"):
+        return problem
+    _typing_via_portal = True
+
+    def ask_permission():
+        try:
+            portal.open_keyboard()
+            log.info("  Portal keyboard ready")
+        except Exception as e:
+            log.warning(f"  Portal keyboard not available: {e}")
+            notify("⚠️ OkaWhisp cannot type yet", f"{e}. You will be asked again after the next dictation.")
+    threading.Thread(target=ask_permission, daemon=True).start()
+    return None
 
 
 UINPUT_NAME = "okawhisp-virtual-keyboard"
@@ -1052,10 +1075,8 @@ _uinput = None
 
 
 def _open_virtual_keyboard():
-    """Virtual keyboard for Wayland (needs write access to /dev/uinput).
+    """Virtual keyboard (needs write access to /dev/uinput), seen by every compositor.
 
-    xdotool's XTEST events never reach native Wayland windows even though
-    xdotool reports success; a uinput device is seen by every compositor.
     Opened once and kept: compositors need a moment to pick up a new device.
     """
     global _uinput
@@ -1071,10 +1092,16 @@ def _open_virtual_keyboard():
 
 
 def _press_keys(*names: str):
-    """Press a key combination, e.g. ("KEY_LEFTCTRL", "KEY_V"). Raises OSError without uinput access."""
+    """Press a key combination, e.g. ("KEY_LEFTCTRL", "KEY_V"). Raises OSError without permission."""
     from evdev import ecodes
-    kbd = _open_virtual_keyboard()
     codes = [getattr(ecodes, n) for n in names]
+    if _typing_via_portal:
+        try:
+            _get_portal().press_keys(codes)
+        except Exception as e:
+            raise OSError(f"portal: {e}") from e
+        return
+    kbd = _open_virtual_keyboard()
     for value, seq in ((1, codes), (0, codes[::-1])):
         for code in seq:
             kbd.write(ecodes.EV_KEY, code, value)
@@ -1083,53 +1110,36 @@ def _press_keys(*names: str):
 
 
 def type_text(text):
-    """Type text into the active window (clipboard+paste under Wayland, xdotool under X11).
+    """Insert text into the active window: clipboard + paste keys.
 
-    Sending single key codes would depend on the keyboard layout. On a Swiss/German QWERTZ
-    layout that swaps y/z and other symbols, and it has no mapping at all for
-    umlauts/ß, silently stopping mid-string the moment it hits one. Clipboard
-    paste sidesteps per-character mapping entirely: wl-copy transfers raw
-    UTF-8. Uses Ctrl+Shift+V, not Ctrl+V: shells bind plain Ctrl+V to
-    readline's quoted-insert, so terminal emulators (gnome-terminal, konsole,
-    kitty, alacritty, ...) deliberately use Ctrl+Shift+V for paste instead —
-    and it's unaffected by the y/z swap either way.
+    Sending single key codes would depend on the keyboard layout (y/z on QWERTZ)
+    and has no mapping for umlauts/ß. Pasting transfers raw UTF-8. Uses
+    Ctrl+Shift+V, not Ctrl+V: shells bind plain Ctrl+V to readline's
+    quoted-insert, so terminal emulators use Ctrl+Shift+V for paste.
     """
-    if _is_wayland():
-        old_clip = None
-        try:
-            old_clip = subprocess.run(
-                ['wl-paste', '--no-newline'], capture_output=True, timeout=2
-            ).stdout
-        except Exception:
-            pass
-        try:
-            subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
-            time.sleep(0.05)
-            _press_keys("KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V")
-            time.sleep(0.15)
-            return True
-        except (subprocess.SubprocessError, OSError, ImportError) as e:
-            log.warning(f"  Wayland paste failed: {e}")
-            return False
-        finally:
-            if old_clip is not None:
-                def _restore_clipboard():
-                    time.sleep(1.0)
-                    try:
-                        subprocess.run(['wl-copy'], input=old_clip, check=True, timeout=5)
-                    except Exception:
-                        pass
-                threading.Thread(target=_restore_clipboard, daemon=True).start()
+    old_clip = None
     try:
-        subprocess.run(
-            ['xdotool', 'type', '--delay', '10', '--clearmodifiers', text],
-            check=True,
-            timeout=30
-        )
+        old_clip = subprocess.run(['wl-paste', '--no-newline'], capture_output=True, timeout=2).stdout
+    except Exception:
+        pass
+    try:
+        subprocess.run(['wl-copy'], input=text.encode('utf-8'), check=True, timeout=5)
+        time.sleep(0.05)
+        _press_keys("KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V")
+        time.sleep(0.15)
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        print(f"  xdotool Error: {e}")
+    except (subprocess.SubprocessError, OSError, ImportError) as e:
+        log.warning(f"  Paste failed: {e}")
         return False
+    finally:
+        if old_clip is not None:
+            def _restore_clipboard():
+                time.sleep(1.0)
+                try:
+                    subprocess.run(['wl-copy'], input=old_clip, check=True, timeout=5)
+                except Exception:
+                    pass
+            threading.Thread(target=_restore_clipboard, daemon=True).start()
 
 
 def get_rms(data):
@@ -2492,22 +2502,18 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
 
     # ── 8. Type text into active window ─────────────────────────
     time.sleep(0.3)
-    window = _active_window_name()
     typed = type_text(text)
     if _tray is not None:
         _tray.add_transcript(text)
     if typed:
-        notify_transcript(text, title=f"💚 Transcription done · {model_label}", window=window)
+        notify_transcript(text, title=f"💚 Transcription done · {model_label}")
         log.info("  [8] ✅ Text typed into window")
 
         # PTT mode: press Enter to send
         if ptt_mode:
             time.sleep(0.1)
             try:
-                if _is_wayland():
-                    _press_keys("KEY_ENTER")
-                else:
-                    subprocess.run(['xdotool', 'key', 'Return'], check=True, timeout=2)
+                _press_keys("KEY_ENTER")
                 log.info("  [8] ⏎  PTT mode: Enter pressed (message sent)")
             except Exception as e:
                 log.warning(f"  [8] ⚠️  PTT Enter failed: {e}")
@@ -2519,220 +2525,122 @@ def _run_voice_input(ptt_mode: bool = False, skip_start_sound: bool = False):
         log.error("  [8] ❌ typing failed")
 
 
-def listen_keyboard_hotkey(hotkey):
-    """Listen for global hotkey via pynput"""
-    try:
-        from pynput import keyboard
+class HotkeyState:
+    """Turns press/release of the hotkey into recordings, whatever detects the keys.
 
-        alt_gr_key = getattr(keyboard.Key, 'alt_gr', None) or getattr(keyboard.Key, 'alt_r', None)
-        if alt_gr_key is None:
-            try:
-                alt_gr_key = keyboard.KeyCode.from_vk(65027)
-            except Exception:
-                alt_gr_key = None
+    Tap = toggle mode (stops on silence); hold for 300 ms = push-to-talk.
+    """
+    HOLD_S = 0.3
 
-        key_map = {
-            'F1': keyboard.Key.f1, 'F2': keyboard.Key.f2,
-            'F3': keyboard.Key.f3, 'F4': keyboard.Key.f4,
-            'F5': keyboard.Key.f5, 'F6': keyboard.Key.f6,
-            'F7': keyboard.Key.f7, 'F8': keyboard.Key.f8,
-            'F9': keyboard.Key.f9, 'F10': keyboard.Key.f10,
-            'F11': keyboard.Key.f11, 'F12': keyboard.Key.f12,
-        }
-        pause_key = getattr(keyboard.Key, 'pause', None)
-        if pause_key is not None:
-            key_map.update({'PAUSE': pause_key, 'BREAK': pause_key})
-        ctrl_r_key = getattr(keyboard.Key, 'ctrl_r', None)
-        if ctrl_r_key is not None:
-            key_map.update({'RIGHT_CTRL': ctrl_r_key, 'CTRL_R': ctrl_r_key, 'RCTRL': ctrl_r_key})
-        scroll_lock_key = getattr(keyboard.Key, 'scroll_lock', None)
-        if scroll_lock_key is not None:
-            key_map['SCROLL_LOCK'] = scroll_lock_key
+    def __init__(self):
+        self._pressed_at = None
+        self._ptt = False
 
-        # AltGr aliases (layout-dependent naming)
-        if alt_gr_key is not None:
-            key_map.update({
-                'ALT_GR': alt_gr_key,
-                'ALTGR': alt_gr_key,
-                'RIGHT_ALT': alt_gr_key,
-                'RALT': alt_gr_key,
-            })
+    def press(self):
+        if _recording_lock.locked():
+            log.debug("🔑 Ignored (recording in progress)")
+            return
+        if self._pressed_at is not None:
+            return  # auto-repeat while held
+        self._pressed_at = time.time()
+        self._ptt = False
+        threading.Thread(target=self._check_hold, args=(self._pressed_at,), daemon=True).start()
 
-        hotkey_norm = hotkey.upper().replace('-', '_').replace(' ', '_')
-        target_key = key_map.get(hotkey_norm)
+    def cancel(self):
+        """Another key was pressed: the hotkey is used as a modifier (e.g. right Ctrl+C)."""
+        if not self._ptt:
+            self._pressed_at = None
 
-        def _extract_vk(key_obj):
-            if key_obj is None:
-                return None
-            vk = getattr(key_obj, 'vk', None)
-            if vk is not None:
-                return vk
-            value = getattr(key_obj, 'value', None)
-            if value is not None:
-                vk = getattr(value, 'vk', None)
-                if vk is not None:
-                    return vk
-            scan_code = getattr(key_obj, 'scan_code', None)
-            if scan_code is not None:
-                return scan_code
-            return None
+    def release(self):
+        global _ptt_stop_requested
+        if self._pressed_at is None:
+            return  # press was ignored or cancelled
+        duration = time.time() - self._pressed_at
+        was_ptt, self._pressed_at, self._ptt = self._ptt, None, False
+        if was_ptt:
+            log.info(f"◀  PTT release after {duration:.1f}s — Stopping")
+            _ptt_stop_requested = True
+            threading.Thread(target=self._chime_when, args=(_recording_stopped_event, 2.5, "record_end"),
+                             daemon=True).start()
+        elif not _recording_lock.locked():
+            log.info("▶  Short press — Toggle mode")
+            threading.Thread(target=do_voice_input, daemon=True).start()
 
-        # AltGr special handling: on Linux/X11 systems AltGr can be various keysyms
-        # See: /usr/include/X11/keysymdef.h
-        altgr_vk_codes = {
-            65027,  # 0xFE03 = XK_ISO_Level3_Shift (AltGr on European ISO keyboards: DE, CH, FR, etc.)
-            65406,  # 0xFF7E = XK_Alt_R (Right Alt on US keyboards)
-            65312,  # 0xFF20 = XK_Multi_key (Compose, sometimes used)
-            65511,  # 0xFFE7 = XK_Meta_L (rare)
-            65512,  # 0xFFE8 = XK_Meta_R (rare)
-            65513,  # 0xFFE9 = XK_Alt_L
-            65514,  # 0xFFEA = XK_Alt_R (alternative)
-        }
-        altgr_key_vk = _extract_vk(alt_gr_key)
-        if altgr_key_vk:
-            altgr_vk_codes.add(altgr_key_vk)
-        is_altgr_hotkey = hotkey_norm in ('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT')
+    def _check_hold(self, pressed_at):
+        time.sleep(self.HOLD_S)
+        if self._pressed_at != pressed_at or _recording_lock.locked():
+            return
+        self._ptt = True
+        log.info("▶  PTT mode — Recording while key held")
+        # Start recording first, so that the first words are not cut off.
+        threading.Thread(target=do_voice_input, kwargs={"ptt_mode": True, "skip_start_sound": True},
+                         daemon=True).start()
+        self._chime_when(_recording_ready_event, 1.5, "record_start")
 
-        if not target_key and not is_altgr_hotkey:
-            print(f"  ❌ Unknown hotkey: {hotkey}")
-            print(f"     Available: {', '.join(sorted(set(key_map.keys())))}")
-            sys.exit(1)
+    @staticmethod
+    def _chime_when(event, timeout, sound):
+        if not event.wait(timeout=timeout):
+            log.warning(f"  [ptt] event timeout; playing {sound} anyway")
+        play_sound(sound)
 
-        # PTT (Push-to-Talk) state
-        ptt_state = {
-            'press_time': None,
-            'ptt_active': False,
-            'ptt_threshold': 0.3,  # 300ms to trigger PTT mode
-        }
 
-        def is_hotkey(key):
-            """Check if key matches configured hotkey"""
-            if target_key and key == target_key:
-                return True
-            if is_altgr_hotkey:
-                key_vk = _extract_vk(key)
-                if key_vk in altgr_vk_codes:
-                    return True
-            return False
+# Portal shortcuts name keys like xkbcommon. A single modifier (right Ctrl, AltGr)
+# cannot be a portal shortcut, so those hotkeys use DEFAULT_PORTAL_SHORTCUT.
+DEFAULT_PORTAL_SHORTCUT = "CTRL+ALT+space"
+PORTAL_KEY_NAMES = {"PAUSE": "Pause", "BREAK": "Pause", "SCROLL_LOCK": "Scroll_Lock",
+                    **{f"F{i}": f"F{i}" for i in range(1, 13)}}
 
-        def on_press(key):
-            if not is_hotkey(key):
-                # Hotkey used as a modifier (e.g. right Ctrl+C) → not a recording request
-                if not ptt_state['ptt_active']:
-                    ptt_state['press_time'] = None
-                return
 
-            # Debug: Log every hotkey press
-            log.debug(f"🔑 Hotkey PRESS detected: {key}")
+def _portal_trigger(hotkey: str) -> str:
+    name = hotkey.upper().replace('-', '_').replace(' ', '_')
+    return PORTAL_SHORTCUT or PORTAL_KEY_NAMES.get(name, DEFAULT_PORTAL_SHORTCUT)
 
-            # Already recording? Ignore
-            if _recording_lock.locked():
-                log.debug("🔑 Ignored (recording in progress)")
-                return
 
-            # Record press time for PTT detection
-            if ptt_state['press_time'] is None:
-                ptt_state['press_time'] = time.time()
-                ptt_state['ptt_active'] = False
-
-                # Start delayed PTT check
-                def check_ptt():
-                    time.sleep(ptt_state['ptt_threshold'])
-                    if ptt_state['press_time'] is not None and not _recording_lock.locked():
-                        # Still held after threshold → PTT mode
-                        ptt_state['ptt_active'] = True
-                        log.info("▶  PTT mode — Recording while key held")
-
-                        # Start recording FIRST to avoid clipping first spoken words.
-                        thread = threading.Thread(
-                            target=lambda: do_voice_input(ptt_mode=True, skip_start_sound=True),
-                            daemon=True,
-                        )
-                        thread.start()
-
-                        # Optional UX chime after recording has started (non-blocking).
-                        def _late_ptt_chime():
-                            # Event-driven: chime only after recording path reports mic-ready.
-                            # Timeout keeps UX responsive if readiness event is delayed.
-                            ready = _recording_ready_event.wait(timeout=1.5)
-                            if not ready:
-                                log.warning("  [ptt] ready-event timeout; playing start chime fallback")
-                            play_sound("record_start")
-                        threading.Thread(target=_late_ptt_chime, daemon=True).start()
-
-                threading.Thread(target=check_ptt, daemon=True).start()
-
-        def on_release(key):
-            if not is_hotkey(key):
-                return
-
-            # Debug: Log every hotkey release
-            log.debug(f"🔑 Hotkey RELEASE detected: {key}")
-
-            if ptt_state['press_time'] is None:
-                return  # press was ignored or cancelled by a key combination
-            press_duration = time.time() - ptt_state['press_time']
-            was_ptt = ptt_state['ptt_active']
-
-            # Reset state
-            ptt_state['press_time'] = None
-            ptt_state['ptt_active'] = False
-
-            if was_ptt:
-                # PTT mode: request stop, then play stop sound when stream actually stopped.
-                log.info(f"◀  PTT release after {press_duration:.1f}s — Stopping")
-                global _ptt_stop_requested
-                _ptt_stop_requested = True
-
-                def _ptt_stop_chime_on_event():
-                    stopped = _recording_stopped_event.wait(timeout=2.5)
-                    if not stopped:
-                        log.warning("  [ptt] stop-event timeout; playing stop chime fallback")
-                    play_sound("record_end")
-
-                threading.Thread(target=_ptt_stop_chime_on_event, daemon=True).start()
-            elif press_duration < ptt_state['ptt_threshold'] and not _recording_lock.locked():
-                # Short press: toggle mode (original behavior)
-                log.info("▶  Short press — Toggle mode")
-                thread = threading.Thread(target=lambda: do_voice_input(ptt_mode=False), daemon=True)
-                thread.start()
-
-        print(f"  🎹 Hotkey: {hotkey}")
-        print("  📍 Method: pynput (global keyboard listener)")
-        print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
-
-        # Retry loop: restart listener if X11 connection breaks
-        # (e.g. screen lock, display manager restart, Xlib broken pipe)
-        while not should_exit:
-            try:
-                with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-                    listener.join()
-                if should_exit:
-                    break
-                log.warning("  ⚠ Hotkey listener exited unexpectedly — restarting in 3s...")
-                time.sleep(3)
-            except Exception as e:
-                if should_exit:
-                    break
-                log.warning(f"  ⚠ Hotkey listener error: {e} — restarting in 3s...")
-                time.sleep(3)
-
-    except ImportError:
+def listen_portal_hotkey(hotkey):
+    """Global shortcut assigned by the desktop (GlobalShortcuts portal)."""
+    portal = _get_portal()
+    if portal is None or not portal.version("org.freedesktop.portal.GlobalShortcuts"):
+        log.info("  This desktop has no portal for global shortcuts")
         return False
 
+    failures = 0
+    while not should_exit:
+        state = HotkeyState()
+        try:
+            keys = portal.bind_shortcut(_portal_trigger(hotkey), state.press, state.release)
+        except Exception as e:
+            failures += 1
+            log.warning(f"  ⚠ Portal shortcut not available: {e}")
+            if "denied" in str(e) or failures >= 3:
+                notify("❌ No recording shortcut", "The desktop did not assign a shortcut. To try again: "
+                       "systemctl --user restart okawhisp", "critical")
+                while not should_exit:   # keep the service (tray, CLI) running
+                    time.sleep(1)
+                break
+            time.sleep(5)
+            continue
+        failures = 0
+        print(f"  🎹 Hotkey: {keys or _portal_trigger(hotkey)}")
+        print("  📍 Method: desktop portal (GlobalShortcuts)")
+        log.info(f"  📍 Portal shortcut ready: {keys or '(no description)'}")
+        while not should_exit and not portal.shortcut_lost.wait(1):
+            pass
+        if not should_exit:
+            log.warning("  ⚠ Portal shortcut lost — registering again")
+            time.sleep(3)
     return True
 
 
-def listen_evdev_hotkey(hotkey):
-    """Listen for global hotkey via evdev (raw /dev/input).
+RESCAN_S = 2.0   # how often to look for newly connected keyboards
 
-    pynput's Linux backend only sees key events the X server receives, which
-    under a native Wayland session (gnome-wayland etc.) only happens while an
-    XWayland client has focus. Reading /dev/input directly bypasses the
-    compositor/X server entirely, so the hotkey works regardless of window focus.
-    Requires read access to /dev/input/event* — granted via a uaccess udev
-    tag (see install.sh), not group membership: group changes only apply
-    after a fresh login, uaccess applies immediately.
+
+def listen_evdev_hotkey(hotkey):
+    """Global hotkey from the keyboards' kernel devices (/dev/input/event*).
+
+    Works on every compositor and allows single-key hotkeys. Needs read access,
+    granted by the installer's uaccess udev rule. Keyboards may be connected and
+    removed at any time (USB, docks, Bluetooth).
+    Returns False if no keyboard is accessible at the start.
     """
     try:
         import evdev
@@ -2740,162 +2648,78 @@ def listen_evdev_hotkey(hotkey):
     except ImportError:
         return False
 
-    hotkey_norm = hotkey.upper().replace('-', '_').replace(' ', '_')
-    is_altgr_hotkey = hotkey_norm in ('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT')
-
-    key_code_map = {
-        'F1': ecodes.KEY_F1, 'F2': ecodes.KEY_F2, 'F3': ecodes.KEY_F3, 'F4': ecodes.KEY_F4,
-        'F5': ecodes.KEY_F5, 'F6': ecodes.KEY_F6, 'F7': ecodes.KEY_F7, 'F8': ecodes.KEY_F8,
-        'F9': ecodes.KEY_F9, 'F10': ecodes.KEY_F10, 'F11': ecodes.KEY_F11, 'F12': ecodes.KEY_F12,
-        'PAUSE': ecodes.KEY_PAUSE, 'BREAK': ecodes.KEY_PAUSE,
+    key_codes = {
+        **{f'F{i}': getattr(ecodes, f'KEY_F{i}') for i in range(1, 13)},
+        **dict.fromkeys(('PAUSE', 'BREAK'), ecodes.KEY_PAUSE),
         'SCROLL_LOCK': ecodes.KEY_SCROLLLOCK,
-        'RIGHT_CTRL': ecodes.KEY_RIGHTCTRL, 'CTRL_R': ecodes.KEY_RIGHTCTRL, 'RCTRL': ecodes.KEY_RIGHTCTRL,
+        **dict.fromkeys(('RIGHT_CTRL', 'CTRL_R', 'RCTRL'), ecodes.KEY_RIGHTCTRL),
+        **dict.fromkeys(('ALT_GR', 'ALTGR', 'RIGHT_ALT', 'RALT'), ecodes.KEY_RIGHTALT),
     }
-    target_code = key_code_map.get(hotkey_norm)
-    if target_code is None and not is_altgr_hotkey:
-        log.warning(f"  ⚠ evdev: unknown hotkey '{hotkey}' — falling back")
+    target_code = key_codes.get(hotkey.upper().replace('-', '_').replace(' ', '_'))
+    if target_code is None:
+        log.error(f"  ❌ Unknown hotkey '{hotkey}'. Available: {', '.join(sorted(key_codes))}")
         return False
-
-    def is_hotkey_code(code):
-        return code == ecodes.KEY_RIGHTALT if is_altgr_hotkey else code == target_code
-
-    try:
-        devices = [evdev.InputDevice(p) for p in evdev.list_devices()]
-    except Exception as e:
-        log.warning(f"  ⚠ evdev: cannot list input devices: {e}")
-        return False
-
-    keyboards = [
-        d for d in devices
-        if d.name != UINPUT_NAME and ecodes.KEY_A in d.capabilities().get(ecodes.EV_KEY, [])
-    ]
-    for d in devices:
-        if d not in keyboards:
-            d.close()
-
-    if not keyboards:
-        log.warning("  ⚠ evdev: no readable keyboard devices found (missing udev uaccess rule? see install.sh) — falling back")
-        return False
-
-    print(f"  🎹 Hotkey: {hotkey}")
-    print("  📍 Method: evdev (raw /dev/input, Wayland-safe)")
-    print("  📍 PTT mode: hold key ≥300ms = Push-to-Talk")
-    log.info(f"  📍 evdev: monitoring {len(keyboards)} keyboard device(s)")
-
-    ptt_state = {
-        'press_time': None,
-        'ptt_active': False,
-        'ptt_threshold': 0.3,
-    }
-
-    def handle_press():
-        if _recording_lock.locked():
-            log.debug("🔑 Ignored (recording in progress)")
-            return
-        if ptt_state['press_time'] is not None:
-            return  # auto-repeat while held — already tracking this press
-
-        ptt_state['press_time'] = time.time()
-        ptt_state['ptt_active'] = False
-
-        def check_ptt():
-            time.sleep(ptt_state['ptt_threshold'])
-            if ptt_state['press_time'] is not None and not _recording_lock.locked():
-                ptt_state['ptt_active'] = True
-                log.info("▶  PTT mode — Recording while key held")
-
-                thread = threading.Thread(
-                    target=lambda: do_voice_input(ptt_mode=True, skip_start_sound=True),
-                    daemon=True,
-                )
-                thread.start()
-
-                def _late_ptt_chime():
-                    ready = _recording_ready_event.wait(timeout=1.5)
-                    if not ready:
-                        log.warning("  [ptt] ready-event timeout; playing start chime fallback")
-                    play_sound("record_start")
-                threading.Thread(target=_late_ptt_chime, daemon=True).start()
-
-        threading.Thread(target=check_ptt, daemon=True).start()
-
-    def handle_release():
-        if ptt_state['press_time'] is None:
-            return
-        press_duration = time.time() - ptt_state['press_time']
-        was_ptt = ptt_state['ptt_active']
-        ptt_state['press_time'] = None
-        ptt_state['ptt_active'] = False
-
-        if was_ptt:
-            log.info(f"◀  PTT release after {press_duration:.1f}s — Stopping")
-            global _ptt_stop_requested
-            _ptt_stop_requested = True
-
-            def _ptt_stop_chime_on_event():
-                stopped = _recording_stopped_event.wait(timeout=2.5)
-                if not stopped:
-                    log.warning("  [ptt] stop-event timeout; playing stop chime fallback")
-                play_sound("record_end")
-            threading.Thread(target=_ptt_stop_chime_on_event, daemon=True).start()
-        elif press_duration < ptt_state['ptt_threshold'] and not _recording_lock.locked():
-            log.info("▶  Short press — Toggle mode")
-            thread = threading.Thread(target=lambda: do_voice_input(ptt_mode=False), daemon=True)
-            thread.start()
 
     sel = selectors.DefaultSelector()
-    for dev in keyboards:
-        sel.register(dev, selectors.EVENT_READ)
+    keyboards = {}    # path → device
+    ignored = set()   # paths of mice, power buttons, our own virtual keyboard, ...
+    state = HotkeyState()
 
-    try:
-        while not should_exit:
+    def rescan():
+        paths = set(evdev.list_devices())
+        ignored.intersection_update(paths)
+        for path in paths - ignored - keyboards.keys():
             try:
-                for sel_key, _ in sel.select(timeout=1.0):
-                    dev = sel_key.fileobj
-                    try:
-                        for event in dev.read():
-                            if event.type != ecodes.EV_KEY:
-                                continue
-                            if is_hotkey_code(event.code):
-                                if event.value == 1:
-                                    handle_press()
-                                elif event.value == 0:
-                                    handle_release()
-                            elif event.value == 1 and not ptt_state['ptt_active']:
-                                # Hotkey used as a modifier (e.g. right Ctrl+C)
-                                ptt_state['press_time'] = None
-                    except BlockingIOError:
-                        continue
-            except Exception as e:
-                if should_exit:
-                    break
-                log.warning(f"  ⚠ evdev listener error: {e} — restarting in 3s...")
-                time.sleep(3)
-    finally:
-        for dev in keyboards:
-            try:
-                sel.unregister(dev)
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue   # just removed, or access not granted yet
+            if dev.name != UINPUT_NAME and ecodes.KEY_A in dev.capabilities().get(ecodes.EV_KEY, []):
+                keyboards[path] = dev
+                sel.register(dev, selectors.EVENT_READ, path)
+                log.info(f"  ⌨️  Keyboard: {dev.name}")
+            else:
+                ignored.add(path)
                 dev.close()
-            except Exception:
-                pass
 
-    return True
+    def remove(path):
+        dev = keyboards.pop(path)
+        log.info(f"  ⌨️  Keyboard removed: {dev.name}")
+        sel.unregister(dev)
+        dev.close()
+        state.release()   # the key cannot be released any more
 
+    def handle(event):
+        if event.type != ecodes.EV_KEY:
+            return
+        if event.code != target_code:
+            if event.value == 1:
+                state.cancel()
+        elif event.value == 1:
+            state.press()
+        elif event.value == 0:
+            state.release()
 
-def listen_xbindkeys_hotkey(hotkey):
-    """Fallback: Enter-based input"""
-    print("  ⚠️  pynput not installed.")
-    print("  Install: pip install pynput")
-    print()
+    rescan()
+    if not keyboards:
+        log.info("  No readable keyboard in /dev/input")
+        return False
 
+    print(f"  🎹 Hotkey: {hotkey} (tap = toggle, hold = push-to-talk)")
+    print("  📍 Method: kernel devices (/dev/input)")
+    next_scan = time.monotonic() + RESCAN_S
     while not should_exit:
-        try:
-            input("  ⏎  Press ENTER to record (Ctrl+C to exit)... ")
-            thread = threading.Thread(target=do_voice_input, daemon=True)
-            thread.start()
-            thread.join()
-        except (EOFError, KeyboardInterrupt):
-            break
+        for key, _ in sel.select(timeout=RESCAN_S):
+            try:
+                for event in key.fileobj.read():
+                    handle(event)
+            except BlockingIOError:
+                continue
+            except OSError:   # unplugged
+                remove(key.data)
+        if time.monotonic() >= next_scan:
+            rescan()
+            next_scan = time.monotonic() + RESCAN_S
+    return True
 
 
 def main():
@@ -2908,6 +2732,7 @@ def main():
     global WHISPER_API_BASE_URL, WHISPER_API_KEY, WHISPER_API_MODEL
     global IDLE_CLOSE_SECONDS, ACTION_TRIGGERS, ACTION_COOLDOWN_MS, AUTO_PROMPT_FROM_TRIGGERS, WATCH_ACTIVE
     global WATCH_MAX_SEGMENT_MS, WATCH_SILENCE_MS, WATCH_MIN_SEGMENT_MS
+    global WAYLAND_METHOD, PORTAL_SHORTCUT
     global COMPUTE_TYPE, CPU_FALLBACK_MAX_S, TRANSCRIPT_NOTIFY_S, TRAY_ENABLED, NOTIFY_SECONDS
 
     _setup_logging()
@@ -2929,6 +2754,13 @@ def main():
     if rec.get("device") is not None:
         INPUT_DEVICE = str(rec["device"])
         log.info(f"  Config: device override = {INPUT_DEVICE}")
+
+    wayland_cfg = cfg.get("wayland", {})
+    WAYLAND_METHOD = str(wayland_cfg.get("method", "auto")).lower()
+    if WAYLAND_METHOD not in ("auto", "portal", "kernel"):
+        log.warning(f"  Config: unknown wayland method {WAYLAND_METHOD!r} — using auto")
+        WAYLAND_METHOD = "auto"
+    PORTAL_SHORTCUT = wayland_cfg.get("portal_shortcut")
 
     # Config values as defaults (CLI overrides these)
     if rec.get("compute_type"):
@@ -3055,6 +2887,12 @@ Config file: ~/.config/okawhisp/config.toml
     log.info(f"  ⚙️  idle_auto_close_seconds={IDLE_CLOSE_SECONDS} | triggers={len(ACTION_TRIGGERS)}")
     log.info(f"  ⚙️  watch: {'on' if WATCH_ACTIVE else 'off'} | VAD-based | max_seg={WATCH_MAX_SEGMENT_MS}ms silence={WATCH_SILENCE_MS}ms min_seg={WATCH_MIN_SEGMENT_MS}ms")
 
+    if not _is_wayland():
+        log.error("  ❌ OkaWhisp needs a Wayland session (X11 was supported up to version 1.1)")
+        notify("❌ OkaWhisp needs Wayland", "Log out and choose a Wayland session. "
+               "X11 was supported up to version 1.1.", "critical")
+        sys.exit(EXIT_NO_WAYLAND)
+
     # Signal Handler
     def signal_handler(sig, frame):
         global should_exit
@@ -3073,28 +2911,15 @@ Config file: ~/.config/okawhisp/config.toml
     start_output_keepalive()
 
     # ── Pre-flight checks (before slow model loading) ─────────
-    # xdotool is essential for typing — check early, before spending time on model download.
-    try:
-        subprocess.run(['xdotool', '--version'], capture_output=True, check=True)
-        print("  ✅ xdotool available")
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        print("  ❌ xdotool not found! Install via: sudo apt install xdotool")
-        sys.exit(1)
-
-    # Wayland: xdotool/XTEST can't reach native Wayland clients (e.g. gnome-terminal),
-    # so typing goes through clipboard + paste from a virtual keyboard instead.
-    if _is_wayland():
-        problems = [f"{t} not found (install wl-clipboard)" for t in ("wl-copy", "wl-paste") if not shutil.which(t)]
-        try:
-            _open_virtual_keyboard()
-        except (OSError, ImportError) as e:
-            problems.append(f"no access to /dev/uinput ({e}) — run the installer again")
-        if problems:
-            for problem in problems:
-                print(f"  ⚠️  Wayland typing will not work: {problem}")
-                log.warning(f"  Wayland typing will not work: {problem}")
-        else:
-            print("  ✅ Wayland detected — typing via clipboard + paste")
+    problems = [f"{t} not found (install wl-clipboard)" for t in ("wl-copy", "wl-paste") if not shutil.which(t)]
+    typing_problem = _setup_wayland_typing()
+    if typing_problem:
+        problems.append(f"{typing_problem} — run the installer again")
+    for problem in problems:
+        print(f"  ⚠️  Typing will not work: {problem}")
+        log.warning(f"  Typing will not work: {problem}")
+    if not problems:
+        print(f"  ✅ Typing via clipboard + {'desktop portal' if _typing_via_portal else 'virtual keyboard'}")
     print()
 
     # GPU check
@@ -3243,18 +3068,17 @@ Config file: ~/.config/okawhisp/config.toml
     # This ensures the watch loop gets a clean parec process.
     _start_watch_thread()
 
-    # Prefer evdev on Wayland (pynput can't see keys outside XWayland focus);
-    # otherwise try pynput first and fall back to evdev, then to Enter-key input.
-    is_linux = sys.platform.startswith("linux")
-    on_wayland = is_linux and _is_wayland()
-
-    started = listen_evdev_hotkey(args.key) if on_wayland else False
+    # Kernel devices if accessible, else the desktop portal.
+    started = WAYLAND_METHOD != "portal" and listen_evdev_hotkey(args.key)
+    if not started and WAYLAND_METHOD != "kernel":
+        started = listen_portal_hotkey(args.key)
     if not started:
-        started = listen_keyboard_hotkey(args.key)
-    if not started and is_linux:
-        started = listen_evdev_hotkey(args.key)
-    if not started:
-        listen_xbindkeys_hotkey(args.key)
+        # E.g. the first start on Wayland after an installation on X11.
+        log.error("  ❌ No way to detect the hotkey — run the installer again")
+        notify("❌ Hotkey does not work yet", "OkaWhisp has no keyboard access. "
+               "Please run the installer again in this session.", "critical")
+        while not should_exit:   # keep tray and CLI running
+            time.sleep(1)
 
     # Cleanup on exit
     _cancel_idle_close_timer()
