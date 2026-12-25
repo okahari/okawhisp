@@ -1111,7 +1111,10 @@ def _open_virtual_keyboard():
     if _uinput is None:
         from evdev import UInput, ecodes
         # Full key range, so that udev/libinput classify it as a keyboard.
-        _uinput = UInput({ecodes.EV_KEY: list(range(ecodes.KEY_ESC, ecodes.KEY_MICMUTE + 1))}, name=UINPUT_NAME)
+        try:
+            _uinput = UInput({ecodes.EV_KEY: list(range(ecodes.KEY_ESC, ecodes.KEY_MICMUTE + 1))}, name=UINPUT_NAME)
+        except Exception as e:   # evdev's UInputError is not an OSError
+            raise OSError(str(e)) from e
         time.sleep(0.5)
     return _uinput
 
@@ -3263,6 +3266,11 @@ Config file: ~/.config/okawhisp/config.toml
             started = listen_evdev_hotkey(args.key)
         if not started and WAYLAND_METHOD != "kernel":
             started = listen_portal_hotkey(args.key)
+        if not started:
+            # Typical after switching from X11 to Wayland: the installer has to run once more.
+            log.warning("  ⚠ No way to detect the hotkey on this Wayland desktop — run the installer again")
+            notify("❌ Hotkey does not work yet", "OkaWhisp needs keyboard access on Wayland. "
+                   "Please run the installer again in this session.", "critical")
     if not started:
         started = listen_keyboard_hotkey(args.key)
     if not started and is_linux:

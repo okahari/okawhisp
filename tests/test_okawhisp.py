@@ -497,3 +497,16 @@ def test_portal_failure_is_reported_as_typing_failure(ow, monkeypatch):
     monkeypatch.setattr(ow, "_get_portal", lambda: SimpleNamespace(press_keys=denied))
     with pytest.raises(OSError, match="denied"):
         ow._press_keys("KEY_V")
+
+
+def test_missing_uinput_access_is_an_oserror(ow, monkeypatch):
+    class UInputError(Exception):   # like evdev's
+        pass
+
+    def no_access(*a, **kw):
+        raise UInputError('"/dev/uinput" cannot be opened for writing')
+
+    ecodes = SimpleNamespace(EV_KEY=1, KEY_ESC=1, KEY_MICMUTE=248)
+    monkeypatch.setitem(sys.modules, "evdev", SimpleNamespace(UInput=no_access, ecodes=ecodes))
+    with pytest.raises(OSError, match="cannot be opened"):
+        ow._open_virtual_keyboard()
