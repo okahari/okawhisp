@@ -25,6 +25,8 @@
 - The installer writes a config that fits the hardware (model, precision) and the system language.
 
 ### Fixed
+- Recording recovers when the audio service (PipeWire/PulseAudio) restarts, instead of flooding the log.
+- After a distribution upgrade with a new Python version, OkaWhisp asks to run the installer again instead of crashing repeatedly.
 - Recordings could contain audio from before the key press.
 - Speech detection (silero-vad) silently fell back to a simple volume threshold with new PyTorch versions.
 - Push-to-talk cut off the first half second.
